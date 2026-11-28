@@ -24,9 +24,8 @@ class SkillSource(Protocol):
 
     Implementations return skill models and may raise public ``SkillError``
     subclasses. Temporary source failures should raise
-    ``SkillTransientAccessError`` so the durable activity retry policy can
-    retry them. Unexpected exceptions are classified and redacted by the
-    runtime.
+    ``SkillTransientAccessError`` so callers can apply retry policies. Unexpected
+    exceptions are classified and redacted by the runtime.
 
     The configuration that adds a source owns its non-empty ``source_id``
     value. The source instance may receive it through its constructor or
