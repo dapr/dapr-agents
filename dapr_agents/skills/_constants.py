@@ -11,7 +11,7 @@
 # limitations under the License.
 #
 
-"""Private names shared by the skill tool and replay protocol."""
+"""Private names shared by skill tools and the skill runtime."""
 
 LOAD_SKILL_TOOL_NAME = "load_skill"
 READ_SKILL_RESOURCE_TOOL_NAME = "read_skill_resource"
