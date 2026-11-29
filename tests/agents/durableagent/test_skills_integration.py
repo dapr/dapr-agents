@@ -23,6 +23,15 @@ from dapr_agents.agents.configs import (
     AgentStateConfig,
 )
 from dapr_agents.agents.durable import DurableAgent
+from dapr_agents.hooks import (
+    Deny,
+    Hooks,
+    Mutate,
+    Proceed,
+    RequireApproval,
+    Skip,
+    ToolHookContext,
+)
 from dapr_agents.llm import OpenAIChatClient
 from dapr_agents.skills import Skill, SkillResource
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
@@ -43,7 +52,7 @@ def dapr_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     os.environ.pop("OPENAI_API_KEY", None)
 
 
-def _agent() -> DurableAgent:
+def _agent(*, hooks: Hooks | None = None) -> DurableAgent:
     llm = Mock(spec=OpenAIChatClient)
     llm.generate = AsyncMock()
     llm.prompt_template = None
@@ -75,6 +84,7 @@ def _agent() -> DurableAgent:
         ),
         state=AgentStateConfig(store=StateStoreService(store_name="teststatestore")),
         execution=AgentExecutionConfig(max_iterations=2),
+        hooks=hooks,
     )
 
 
@@ -181,6 +191,212 @@ def test_parallel_skill_tools_activate_before_resource_read() -> None:
             for result in save_calls[-1].kwargs["input"]["tool_results"]
         ] == ["read", "load"]
 
+    workflow.close()
+
+
+def test_mutated_skill_activation_updates_dependency_barrier() -> None:
+    """The barrier uses the post-hook skill name for activation dependencies."""
+
+    def mutate_activation(context: ToolHookContext) -> Mutate | None:
+        if context.step_name == "load_skill":
+            return Mutate(payload={"name": "incident-investigation"})
+        return None
+
+    agent = _agent(hooks=Hooks(before_tool_call=[mutate_activation]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    tool_calls = [
+        {
+            "id": "read",
+            "function": {
+                "name": "read_skill_resource",
+                "arguments": json.dumps(
+                    {"name": "incident-investigation", "path": "reference.md"}
+                ),
+            },
+        },
+        {
+            "id": "load",
+            "function": {
+                "name": "load_skill",
+                "arguments": json.dumps({"name": "other-skill"}),
+            },
+        },
+    ]
+
+    workflow = agent.agent_workflow(ctx, {"task": "use skills"})
+    next(workflow)
+    workflow.send(None)
+    workflow.send(
+        [
+            {
+                "name": "incident-investigation",
+                "description": "Investigate incidents.",
+                "_source_id": "direct:incident-investigation",
+            }
+        ]
+    )
+
+    with patch("dapr.ext.workflow.when_all", return_value="phase"):
+        workflow.send({"tool_calls": tool_calls})
+
+    run_tool_name = agent._activity_name(agent.run_tool)
+    run_tool_calls = [
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == run_tool_name
+    ]
+    # The hook changes the activation name before planning, so the dependent
+    # read is deferred even though the model emitted it first.
+    assert [call.kwargs["input"]["tool_call"]["id"] for call in run_tool_calls] == [
+        "load"
+    ]
+    assert json.loads(
+        run_tool_calls[0].kwargs["input"]["tool_call"]["function"]["arguments"]
+    ) == {"name": "incident-investigation"}
+    workflow.close()
+
+
+def _start_skill_workflow(agent: DurableAgent, ctx: MagicMock):
+    workflow = agent.agent_workflow(ctx, {"task": "use skills"})
+    next(workflow)
+    workflow.send(None)
+    workflow.send(
+        [
+            {
+                "name": "incident-investigation",
+                "description": "Investigate incidents.",
+                "_source_id": "direct:incident-investigation",
+            }
+        ]
+    )
+    return workflow
+
+
+@pytest.mark.parametrize(
+    "decision, expected_content",
+    [
+        (Deny(reason="blocked by policy"), "not executed"),
+        (Skip(result="cached skill result"), "cached skill result"),
+    ],
+    ids=["deny", "skip"],
+)
+def test_skill_hook_decisions_bypass_skill_runtime(
+    decision: Deny | Skip, expected_content: str
+) -> None:
+    """Deny and Skip apply before a skill call reaches the runtime activity."""
+    seen: list[str] = []
+
+    def hook(context: ToolHookContext):
+        seen.append(context.step_name)
+        return decision
+
+    agent = _agent(hooks=Hooks(before_tool_call=[hook]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    workflow = _start_skill_workflow(agent, ctx)
+    tool_call = {
+        "id": "load",
+        "function": {
+            "name": "load_skill",
+            "arguments": json.dumps({"name": "incident-investigation"}),
+        },
+    }
+    workflow.send({"tool_calls": [tool_call]})
+
+    called_names = [call.args[0] for call in ctx.call_activity.call_args_list]
+    assert seen == ["load_skill"]
+    assert agent._activity_name(agent.run_tool) not in called_names
+    save_call = next(
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == agent._activity_name(agent.save_tool_results)
+    )
+    assert expected_content in save_call.kwargs["input"]["tool_results"][0]["content"]
+    workflow.close()
+
+
+def test_skill_hook_proceed_reaches_skill_runtime() -> None:
+    """Proceed leaves the normal skill runtime/activity route unchanged."""
+    agent = _agent(hooks=Hooks(before_tool_call=[lambda _: Proceed()]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    workflow = _start_skill_workflow(agent, ctx)
+    tool_call = {
+        "id": "load",
+        "function": {
+            "name": "load_skill",
+            "arguments": json.dumps({"name": "incident-investigation"}),
+        },
+    }
+    with patch("dapr.ext.workflow.when_all", return_value="phase"):
+        workflow.send({"tool_calls": [tool_call]})
+
+    run_tool_call = next(
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == agent._activity_name(agent.run_tool)
+    )
+    assert run_tool_call.kwargs["input"]["tool_call"] == tool_call
+    workflow.close()
+
+
+@pytest.mark.parametrize("approved", [False, True], ids=["denied", "approved"])
+def test_skill_hook_approval_controls_skill_runtime(approved: bool) -> None:
+    """Approval gates the skill runtime just like other tool execution."""
+    event_task = MagicMock()
+    event_task.get_result.return_value = {
+        "approval_request_id": "approval-1",
+        "approved": approved,
+    }
+
+    def hook(_: ToolHookContext):
+        return RequireApproval(reason="skill access requires approval")
+
+    agent = _agent(hooks=Hooks(before_tool_call=[hook]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+    ctx.wait_for_external_event.return_value = event_task
+    ctx.create_timer.return_value = MagicMock()
+
+    workflow = _start_skill_workflow(agent, ctx)
+    tool_call = {
+        "id": "load",
+        "function": {
+            "name": "load_skill",
+            "arguments": json.dumps({"name": "incident-investigation"}),
+        },
+    }
+    with patch("dapr.ext.workflow.when_any", return_value=event_task):
+        workflow.send({"tool_calls": [tool_call]})
+        workflow.send(None)
+        workflow.send(event_task)
+
+    run_tool_calls = [
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == agent._activity_name(agent.run_tool)
+    ]
+    assert bool(run_tool_calls) is approved
     workflow.close()
 
 

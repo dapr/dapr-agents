@@ -888,12 +888,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                         skill_resource_dispatches: List[
                             Tuple[Dict[str, Any], Dict[str, Any]]
                         ] = []
-                        skill_dispatch_plan = (
-                            self._skill_runtime._skill_dispatch_plan(tool_calls)
-                            if skill_dependency_barrier_enabled
-                            and self._skill_runtime is not None
-                            else None
-                        )
                         generator_tools: List[Any] = []
                         generator_meta: List[Dict[str, Any]] = []
                         sequential_dispatches: List[
@@ -904,7 +898,33 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                 Optional[Dict[str, Any]],
                             ]
                         ] = []
-                        for idx, tc in enumerate(tool_calls):
+
+                        # Apply ``before_tool_call`` mutations before planning skill dependencies so both
+                        # the skill dependency barrier and shared ``run_tool`` activity use the mutated
+                        # arguments.
+                        post_hook_tool_calls = list(tool_calls)
+                        for idx, decision in hook_decisions.items():
+                            if (
+                                isinstance(decision, Mutate)
+                                and decision.payload is not None
+                            ):
+                                post_hook_tool_calls[idx] = {
+                                    **post_hook_tool_calls[idx],
+                                    "function": {
+                                        **post_hook_tool_calls[idx].get("function", {}),
+                                        "arguments": json.dumps(decision.payload),
+                                    },
+                                }
+                        skill_dispatch_plan = (
+                            self._skill_runtime._skill_dispatch_plan(
+                                post_hook_tool_calls
+                            )
+                            if skill_dependency_barrier_enabled
+                            and self._skill_runtime is not None
+                            else None
+                        )
+
+                        for idx, tc in enumerate(post_hook_tool_calls):
                             fn_name = tc["function"]["name"]
 
                             # check hook decisions for this tool call
@@ -945,19 +965,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                     f"Skipping tool '{fn_name}' with hook-provided result (instance={ctx.instance_id})"
                                 )
                                 continue
-
-                            if (
-                                isinstance(hook_decision, Mutate)
-                                and hook_decision.payload is not None
-                            ):
-                                # hook mutated the arguments — rebuild tc with new payload
-                                tc = {
-                                    **tc,
-                                    "function": {
-                                        **tc.get("function", {}),
-                                        "arguments": json.dumps(hook_decision.payload),
-                                    },
-                                }
 
                             tool_obj = self.tool_executor.get_tool(fn_name)
 
