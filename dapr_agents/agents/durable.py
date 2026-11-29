@@ -899,8 +899,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                             ]
                         ] = []
 
-                        # Apply ``before_tool_call`` mutations before planning skill dependencies so both
-                        # the skill dependency barrier and shared ``run_tool`` activity use the mutated
+                        # Apply ``before_tool_call`` mutations before planning skill dependencies so the
+                        # skill dependency barrier and shared ``run_tool`` activity both use the mutated
                         # arguments.
                         post_hook_tool_calls = list(tool_calls)
                         for idx, decision in hook_decisions.items():
@@ -3381,9 +3381,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         ):
             args = args["kwargs"]
 
-        # Route skill tools through the replay-aware runtime before generic
-        # execution. This preserves activation checks, resource budgets,
-        # durable-history fallback, and deterministic operation-key handling.
+        # Route skill tools through the skill runtime to preserve activation checks,
+        # resource budgets, durable-history fallback, and deterministic operation keys.
         if self._skill_runtime is not None and self._skill_runtime.is_skill_tool(
             fn_name
         ):
