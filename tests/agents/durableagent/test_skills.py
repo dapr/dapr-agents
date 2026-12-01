@@ -37,6 +37,7 @@ from dapr_agents.skills import (
 from dapr_agents.skills._durable import SkillStateStore
 from dapr_agents.storage.daprstores.stateservice import StateStoreError
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
+from dapr_agents.types import AssistantMessage, LLMChatCandidate, LLMChatResponse
 from tests.agents.durableagent.test_durable_agent import MockDaprClient
 from tests.fake_state_store import FakeEtagStateStore
 
@@ -605,6 +606,61 @@ def test_skill_prompt_section_is_separate_and_guarded(
     assert skill.name in section
     assert "_source_id" not in section
     assert base_prompt == "Base system instruction."
+
+
+def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Hot-reloaded base instructions do not replace the run catalog snapshot."""
+    agent = make_agent(mock_llm, [skill])
+    agent.llm.generate = Mock(
+        return_value=LLMChatResponse(
+            results=[
+                LLMChatCandidate(
+                    message=AssistantMessage(content="done"), finish_reason="stop"
+                )
+            ]
+        )
+    )
+    agent._infra.get_state = Mock(
+        return_value=MagicMock(messages=[], stream_context=None)
+    )
+    agent._reconstruct_conversation_history = Mock(return_value=[])
+    agent._sync_system_messages_with_state = Mock()
+    agent._process_user_message = Mock()
+    agent._save_assistant_message = Mock()
+    agent.save_state = Mock()
+    agent._get_last_user_message = Mock(return_value=None)
+    agent.text_formatter = Mock()
+    ctx = Mock(spec=WorkflowActivityContext)
+    ctx.workflow_id = "run-1"
+    ctx.task_id = 1
+    catalog = [
+        {
+            "name": skill.name,
+            "description": skill.description,
+            "_source_id": "direct:incident-investigation",
+        }
+    ]
+
+    agent.call_llm(
+        ctx,
+        {"instance_id": "run-1", "task": None, "skill_catalog": catalog},
+    )
+    first_messages = agent.llm.generate.call_args.kwargs["messages"]
+
+    agent._apply_config_update(
+        "agent_system_prompt", "Hot-reloaded system instruction."
+    )
+    agent.call_llm(
+        ctx,
+        {"instance_id": "run-1", "task": None, "skill_catalog": catalog},
+    )
+    reloaded_messages = agent.llm.generate.call_args.kwargs["messages"]
+
+    assert first_messages[1]["content"].startswith("# Available Skills")
+    assert reloaded_messages[0]["content"] == "Hot-reloaded system instruction."
+    assert reloaded_messages[1]["content"] == first_messages[1]["content"]
 
 
 def test_run_tool_routes_skill_calls_and_enforces_activation(

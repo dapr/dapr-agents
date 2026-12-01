@@ -279,15 +279,40 @@ def _start_skill_workflow(agent: DurableAgent, ctx: MagicMock):
 
 
 @pytest.mark.parametrize(
-    "decision, expected_content",
+    "tool_name, arguments, decision, expected_content",
     [
-        (Deny(reason="blocked by policy"), "not executed"),
-        (Skip(result="cached skill result"), "cached skill result"),
+        (
+            "load_skill",
+            {"name": "incident-investigation"},
+            Deny(reason="blocked by policy"),
+            "not executed",
+        ),
+        (
+            "load_skill",
+            {"name": "incident-investigation"},
+            Skip(result="cached skill result"),
+            "cached skill result",
+        ),
+        (
+            "read_skill_resource",
+            {"name": "incident-investigation", "path": "reference.md"},
+            Deny(reason="blocked by policy"),
+            "not executed",
+        ),
+        (
+            "read_skill_resource",
+            {"name": "incident-investigation", "path": "reference.md"},
+            Skip(result="cached resource result"),
+            "cached resource result",
+        ),
     ],
-    ids=["deny", "skip"],
+    ids=["deny-load", "skip-load", "deny-read", "skip-read"],
 )
 def test_skill_hook_decisions_bypass_skill_runtime(
-    decision: Deny | Skip, expected_content: str
+    tool_name: str,
+    arguments: dict[str, str],
+    decision: Deny | Skip,
+    expected_content: str,
 ) -> None:
     """Deny and Skip apply before a skill call reaches the runtime activity."""
     seen: list[str] = []
@@ -306,16 +331,13 @@ def test_skill_hook_decisions_bypass_skill_runtime(
 
     workflow = _start_skill_workflow(agent, ctx)
     tool_call = {
-        "id": "load",
-        "function": {
-            "name": "load_skill",
-            "arguments": json.dumps({"name": "incident-investigation"}),
-        },
+        "id": "skill-tool",
+        "function": {"name": tool_name, "arguments": json.dumps(arguments)},
     }
     workflow.send({"tool_calls": [tool_call]})
 
     called_names = [call.args[0] for call in ctx.call_activity.call_args_list]
-    assert seen == ["load_skill"]
+    assert seen == [tool_name]
     assert agent._activity_name(agent.run_tool) not in called_names
     save_call = next(
         call
@@ -397,6 +419,150 @@ def test_skill_hook_approval_controls_skill_runtime(approved: bool) -> None:
         if call.args[0] == agent._activity_name(agent.run_tool)
     ]
     assert bool(run_tool_calls) is approved
+    workflow.close()
+
+
+def test_mutated_skill_resource_updates_dependency_barrier_and_dispatch() -> None:
+    """Mutated resource arguments must drive both planning and execution."""
+
+    def mutate_resource(context: ToolHookContext) -> Mutate | None:
+        if context.step_name == "read_skill_resource":
+            return Mutate(
+                payload={
+                    "name": "incident-investigation",
+                    "path": "reference.md",
+                }
+            )
+        return None
+
+    agent = _agent(hooks=Hooks(before_tool_call=[mutate_resource]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    tool_calls = [
+        {
+            "id": "read",
+            "function": {
+                "name": "read_skill_resource",
+                "arguments": json.dumps({"name": "other-skill", "path": "wrong.md"}),
+            },
+        },
+        {
+            "id": "load",
+            "function": {
+                "name": "load_skill",
+                "arguments": json.dumps({"name": "incident-investigation"}),
+            },
+        },
+    ]
+    workflow = _start_skill_workflow(agent, ctx)
+
+    with patch("dapr.ext.workflow.when_all", side_effect=["load-phase", "read-phase"]):
+        workflow.send({"tool_calls": tool_calls})
+        run_tool_name = agent._activity_name(agent.run_tool)
+        initial_calls = [
+            call
+            for call in ctx.call_activity.call_args_list
+            if call.args[0] == run_tool_name
+        ]
+        assert [call.kwargs["input"]["tool_call"]["id"] for call in initial_calls] == [
+            "load"
+        ]
+
+        workflow.send(
+            [
+                {
+                    "role": "tool",
+                    "name": "load_skill",
+                    "tool_call_id": "load",
+                    "content": "loaded",
+                }
+            ]
+        )
+        read_call = [
+            call
+            for call in ctx.call_activity.call_args_list
+            if call.args[0] == run_tool_name
+        ][-1]
+        effective_call = read_call.kwargs["input"]["tool_call"]
+        assert json.loads(effective_call["function"]["arguments"]) == {
+            "name": "incident-investigation",
+            "path": "reference.md",
+        }
+        assert agent._skill_runtime is not None
+        assert read_call.kwargs["input"]["skill_operation_key"] == (
+            agent._skill_runtime.operation_key("workflow-1", 1, 0, effective_call)
+        )
+
+        workflow.send(
+            {
+                "role": "tool",
+                "name": "read_skill_resource",
+                "tool_call_id": "read",
+                "content": "read",
+            }
+        )
+    workflow.close()
+
+
+@pytest.mark.parametrize(
+    "blocked_decision",
+    [Deny(reason="blocked by policy"), Skip(result="activation skipped")],
+    ids=["deny", "skip"],
+)
+def test_blocked_skill_activation_does_not_authorize_dependent_read(
+    blocked_decision: Deny | Skip,
+) -> None:
+    """A blocked activation cannot satisfy a same-turn resource dependency."""
+
+    def hook(context: ToolHookContext) -> Deny | Skip | Proceed:
+        if context.step_name == "load_skill":
+            return blocked_decision
+        return Proceed()
+
+    agent = _agent(hooks=Hooks(before_tool_call=[hook]))
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock(name=args[0])
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    workflow = _start_skill_workflow(agent, ctx)
+    tool_calls = [
+        {
+            "id": "read",
+            "function": {
+                "name": "read_skill_resource",
+                "arguments": json.dumps(
+                    {"name": "incident-investigation", "path": "reference.md"}
+                ),
+            },
+        },
+        {
+            "id": "load",
+            "function": {
+                "name": "load_skill",
+                "arguments": json.dumps({"name": "incident-investigation"}),
+            },
+        },
+    ]
+    with patch("dapr.ext.workflow.when_all", return_value="phase"):
+        workflow.send({"tool_calls": tool_calls})
+
+    run_tool_name = agent._activity_name(agent.run_tool)
+    run_tool_calls = [
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == run_tool_name
+    ]
+    assert [call.kwargs["input"]["tool_call"]["id"] for call in run_tool_calls] == [
+        "read"
+    ]
     workflow.close()
 
 
