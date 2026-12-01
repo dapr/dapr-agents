@@ -309,6 +309,10 @@ class SkillRuntimeAdapter:
                 await self._discover_source_catalog(source, source_id, names)
             )
 
+        # Canonicalize catalog order to stabilize prompt text and persisted snapshots
+        # and support prompt caching. Ordering is presentation-only; it does not
+        # affect routing precedence.
+        catalog.sort(key=lambda entry: (entry.source_id, entry.metadata.name))
         try:
             return [entry.to_dict() for entry in catalog]
         except Exception as exc:  # noqa: BLE001 - map catalog serialization failures to a stable public error

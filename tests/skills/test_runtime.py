@@ -333,6 +333,36 @@ async def test_mixed_catalog_routes_direct_and_source_activation(skill: Skill) -
 
 
 @pytest.mark.asyncio
+async def test_catalog_order_is_canonical_across_source_and_metadata_order(
+    skill: Skill,
+) -> None:
+    """Catalog order is stable when source and provider ordering changes."""
+    first = MultiSkillSource(
+        [
+            skill.model_copy(update={"name": "beta-skill"}),
+            skill.model_copy(update={"name": "alpha-skill"}),
+        ]
+    )
+    first.source_id = "source-z"
+    second = MultiSkillSource(
+        [
+            skill.model_copy(update={"name": "delta-skill"}),
+            skill.model_copy(update={"name": "charlie-skill"}),
+        ]
+    )
+    second.source_id = "source-a"
+
+    catalog = await SkillRuntimeAdapter([first, second]).discover_catalog()
+
+    assert [entry["name"] for entry in catalog] == [
+        "charlie-skill",
+        "delta-skill",
+        "alpha-skill",
+        "beta-skill",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mixed_catalog_duplicate_names_fail_closed(skill: Skill) -> None:
     with pytest.raises(SkillCatalogError):
         await SkillRuntimeAdapter([skill, InMemorySource(skill)]).discover_catalog()

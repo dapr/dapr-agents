@@ -617,6 +617,25 @@ def test_skill_prompt_section_is_separate_and_guarded(
     assert base_prompt == "Base system instruction."
 
 
+def test_skill_prompt_section_uses_canonical_catalog_order(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Prompt skill entries follow the runtime's canonical catalog order."""
+    first = skill.model_copy(
+        update={"name": "beta-skill", "description": "Beta skill."}
+    )
+    second = skill.model_copy(
+        update={"name": "alpha-skill", "description": "Alpha skill."}
+    )
+    agent = make_agent(mock_llm, [first, second])
+
+    assert agent._skill_runtime is not None
+    catalog = agent._run_asyncio_task(agent._skill_runtime.discover_catalog("run-1"))
+    section = agent._skill_runtime.prompt_section(catalog)
+
+    assert section.index("alpha-skill") < section.index("beta-skill")
+
+
 def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
     mock_llm: Mock, skill: Skill
 ) -> None:
