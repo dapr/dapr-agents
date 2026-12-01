@@ -302,6 +302,7 @@ def skill() -> Skill:
 
 @pytest.mark.asyncio
 async def test_discover_catalog_merges_direct_and_source_metadata(skill: Skill) -> None:
+    """Catalog discovery combines direct models and source metadata without provenance leaks."""
     source_skill = skill.model_copy(update={"name": "release-notes"})
     source = InMemorySource(source_skill)
     adapter = SkillRuntimeAdapter([skill, source])
@@ -317,6 +318,7 @@ async def test_discover_catalog_merges_direct_and_source_metadata(skill: Skill) 
 
 @pytest.mark.asyncio
 async def test_mixed_catalog_routes_direct_and_source_activation(skill: Skill) -> None:
+    """Catalog entries route activation to direct copies or their source as appropriate."""
     source_skill = skill.model_copy(update={"name": "release-notes"})
     source = InMemorySource(source_skill)
     adapter = SkillRuntimeAdapter([skill, source])
@@ -388,6 +390,7 @@ async def test_duplicate_skill_names_fail_closed(skill: Skill) -> None:
 
 @pytest.mark.asyncio
 async def test_load_is_cached_per_workflow_instance(skill: Skill) -> None:
+    """Repeated activation in one workflow reuses its cached source result."""
     source = InMemorySource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -405,6 +408,7 @@ async def test_load_is_cached_per_workflow_instance(skill: Skill) -> None:
 async def test_resource_read_requires_activation_and_returns_utf8_text(
     skill: Skill,
 ) -> None:
+    """Resource access requires prior activation and materializes valid UTF-8 text."""
     adapter = SkillRuntimeAdapter([skill])
     catalog = await adapter.discover_catalog()
 
@@ -427,6 +431,7 @@ async def test_resource_read_requires_activation_and_returns_utf8_text(
 async def test_resource_read_allows_lazy_source_without_resource_inventory(
     skill: Skill,
 ) -> None:
+    """Lazy sources may resolve an exact resource even when metadata lists none."""
     source = LazyResourceSource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -442,6 +447,7 @@ async def test_resource_read_allows_lazy_source_without_resource_inventory(
 
 @pytest.mark.asyncio
 async def test_history_resource_result_cannot_bypass_activation(skill: Skill) -> None:
+    """Historical resource output cannot authorize a read for an inactive skill."""
     adapter = SkillRuntimeAdapter([skill])
     catalog = await adapter.discover_catalog()
     history = [
@@ -465,6 +471,7 @@ async def test_history_resource_result_cannot_bypass_activation(skill: Skill) ->
 
 @pytest.mark.asyncio
 async def test_history_resource_results_enforce_run_budget(skill: Skill) -> None:
+    """Rehydrated historical resources still count against the per-run byte budget."""
     resources = {
         f"reference-{index}.txt": SkillResource(
             path=f"reference-{index}.txt",
@@ -533,6 +540,7 @@ async def test_binary_resource_is_rejected_without_base64(skill: Skill) -> None:
 async def test_utf8_resource_with_unknown_extension_is_model_readable(
     skill: Skill,
 ) -> None:
+    """Valid UTF-8 remains readable even when the resource extension is unknown."""
     text_skill = skill.model_copy(
         update={
             "resources": {
@@ -559,6 +567,7 @@ async def test_utf8_resource_with_unknown_extension_is_model_readable(
 async def test_history_fallback_reconstructs_results_without_source_calls(
     skill: Skill,
 ) -> None:
+    """Valid historical tool results restore caches without contacting the source."""
     source = InMemorySource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -591,6 +600,7 @@ async def test_history_fallback_reconstructs_results_without_source_calls(
 
 @pytest.mark.asyncio
 async def test_cache_and_budget_are_isolated_by_workflow_instance() -> None:
+    """Each workflow gets independent activation cache and resource budget state."""
     resource = SkillResource(
         path="reference.txt",
         content=b"x" * MAX_RESOURCE_BYTES,
@@ -615,6 +625,7 @@ async def test_cache_and_budget_are_isolated_by_workflow_instance() -> None:
 
 @pytest.mark.asyncio
 async def test_transient_catalog_failure_uses_retryable_error(skill: Skill) -> None:
+    """Temporary discovery failures become retryable public errors without details."""
     source = TransientMetadataSource(skill)
     adapter = SkillRuntimeAdapter([source])
 
@@ -626,6 +637,7 @@ async def test_transient_catalog_failure_uses_retryable_error(skill: Skill) -> N
 
 @pytest.mark.asyncio
 async def test_transient_source_failure_uses_retryable_error(skill: Skill) -> None:
+    """Temporary activation failures preserve retry semantics and redact provider text."""
     source = TransientLoadSource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -639,6 +651,7 @@ async def test_transient_source_failure_uses_retryable_error(skill: Skill) -> No
 
 @pytest.mark.asyncio
 async def test_source_failure_is_redacted(skill: Skill) -> None:
+    """Source exceptions expose neither secret tokens nor private provider locations."""
     adapter = SkillRuntimeAdapter([FailingSource(skill)])
     catalog = await adapter.discover_catalog()
 
@@ -653,6 +666,7 @@ async def test_source_failure_is_redacted(skill: Skill) -> None:
 async def test_resource_paths_are_validated_before_provider_access(
     skill: Skill,
 ) -> None:
+    """Unsafe and missing paths fail locally before the source is consulted."""
     source = RecordingSource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -668,6 +682,7 @@ async def test_resource_paths_are_validated_before_provider_access(
 
 @pytest.mark.asyncio
 async def test_mismatched_provider_resource_is_rejected(skill: Skill) -> None:
+    """A source returning a different resource path is treated as malformed."""
     source = MismatchedResourceSource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -683,6 +698,7 @@ async def test_mismatched_provider_resource_is_rejected(skill: Skill) -> None:
 async def test_source_resource_errors_and_malformed_values_use_public_errors(
     skill: Skill,
 ) -> None:
+    """Resource provider failures and invalid values map to public skill errors."""
     for source, error_type in [
         (SkillErrorResourceSource(skill), SkillAccessError),
         (FailingResourceSource(skill), SkillAccessError),
@@ -747,6 +763,7 @@ def test_adapter_rejects_invalid_source_values() -> None:
 
 @pytest.mark.asyncio
 async def test_malformed_source_outputs_use_public_errors(skill: Skill) -> None:
+    """Malformed source metadata and load values are normalized to public errors."""
     with pytest.raises(SkillAccessError):
         await SkillRuntimeAdapter([SkillErrorMetadataSource()]).discover_catalog()
     with pytest.raises(SkillCatalogError):
@@ -762,6 +779,7 @@ async def test_malformed_source_outputs_use_public_errors(skill: Skill) -> None:
 async def test_source_load_errors_and_name_mismatches_use_public_errors(
     skill: Skill,
 ) -> None:
+    """Activation failures and name mismatches remain inside the public error model."""
     for source, error_type in [
         (SkillErrorLoadSource(skill), SkillAccessError),
         (MismatchedLoadSource(skill), SkillMalformedError),
@@ -774,12 +792,14 @@ async def test_source_load_errors_and_name_mismatches_use_public_errors(
 
 @pytest.mark.asyncio
 async def test_discovery_fails_closed_when_one_source_fails(skill: Skill) -> None:
+    """A single source discovery failure prevents returning a partial catalog."""
     with pytest.raises(SkillAccessError):
         await SkillRuntimeAdapter([skill, FailingMetadataSource()]).discover_catalog()
 
 
 @pytest.mark.asyncio
 async def test_duplicate_fallback_source_id_fails_closed(skill: Skill) -> None:
+    """Fallback source identities must be unique before catalog provenance is persisted."""
     first = InMemorySource(skill)
     second = InMemorySource(skill.model_copy(update={"name": "second-skill"}))
 
@@ -825,6 +845,7 @@ async def test_source_identity_survives_source_reordering(skill: Skill) -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_duplicate_loads_are_single_flight(skill: Skill) -> None:
+    """Concurrent activation requests share one in-flight source load."""
     source = BlockingSource(skill)
     adapter = SkillRuntimeAdapter([source])
     catalog = await adapter.discover_catalog()
@@ -970,6 +991,7 @@ async def test_history_reconstruction_accepts_objects_and_ignores_malformed() ->
 
 @pytest.mark.asyncio
 async def test_history_reconstruction_keeps_same_paths_separate() -> None:
+    """History cache keys include skill names so equal paths remain isolated."""
     first = Skill(
         name="first-skill",
         description="First.",
@@ -1021,6 +1043,7 @@ async def test_history_reconstruction_keeps_same_paths_separate() -> None:
 
 @pytest.mark.asyncio
 async def test_duplicate_history_reads_count_once_toward_budget() -> None:
+    """Repeated historical reads of one resource consume the run budget only once."""
     resources = {
         f"reference-{index}.txt": SkillResource(
             path=f"reference-{index}.txt",

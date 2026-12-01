@@ -42,6 +42,7 @@ from dapr_agents.skills import (
 def test_public_skill_errors_have_stable_categories_and_context(
     error_type: type[SkillError], category: str
 ) -> None:
+    """Public errors expose stable categories and safe skill/path context."""
     error = error_type(
         skill_name="incident-investigation", path="references/checklist.md"
     )

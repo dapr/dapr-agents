@@ -607,6 +607,7 @@ def test_catalog_is_not_injected_without_a_run_catalog() -> None:
 
 @pytest.mark.parametrize("patched", [False, True])
 def test_agent_workflow_patches_skill_discovery_activity(patched: bool) -> None:
+    """Discovery is version-gated so old workflow histories keep their activity order."""
     agent = _agent()
     ctx = MagicMock()
     ctx.instance_id = "workflow-1"

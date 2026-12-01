@@ -261,6 +261,7 @@ def test_skill_operation_key_is_deterministic(mock_llm: Mock, skill: Skill) -> N
 
 
 def test_skill_state_keys_are_stable() -> None:
+    """Catalog, result, and cleanup records use stable namespaced keys."""
     state = SkillStateStore("SkillsAgent", Mock())
 
     assert state.catalog_key("run-1") == "dapr-agents-skills:SkillsAgent:catalog:run-1"
@@ -275,6 +276,7 @@ def test_skill_state_keys_are_stable() -> None:
 def test_discover_skill_catalog_runs_through_activity(
     mock_llm: Mock, skill: Skill
 ) -> None:
+    """Durable catalog discovery combines direct skills with source metadata."""
     source_skill = skill.model_copy(update={"name": "release-notes"})
     source = FakeSource(source_skill)
     agent = make_agent(mock_llm, [skill, source])
@@ -317,6 +319,7 @@ def test_catalog_redelivery_uses_persisted_snapshot(
 def test_malformed_cached_catalog_fails_closed(
     mock_llm: Mock, skill: Skill, catalog: Any
 ) -> None:
+    """Invalid persisted catalog payloads cannot authorize skill operations."""
     fake_store, _, _, agent = make_durable_skill_agent(mock_llm, skill)
     assert agent._skill_runtime is not None
     fake_store.seed(
@@ -331,6 +334,7 @@ def test_malformed_cached_catalog_fails_closed(
 
 
 def test_cleanup_index_updates_preserve_concurrent_result_keys() -> None:
+    """Concurrent result saves must merge cleanup-index updates without loss."""
     # SkillStateStore.save() is synchronous, so threads model two parallel
     # workflow activities.  Sequential saves would never expose a lost
     # read-modify-write update to the shared cleanup index.
@@ -361,6 +365,8 @@ def test_cleanup_index_updates_preserve_concurrent_result_keys() -> None:
 
 
 def test_cleanup_index_is_deleted_last_after_data_cleanup() -> None:
+    """Cleanup retains its index when result deletion fails and removes it afterward."""
+
     class FailingDeleteStore:
         def __init__(self) -> None:
             self.deleted: list[str] = []
@@ -436,6 +442,7 @@ def test_non_mapping_cached_result_is_ignored(mock_llm: Mock, skill: Skill) -> N
 def test_skill_result_redelivery_uses_persisted_result(
     mock_llm: Mock, skill: Skill
 ) -> None:
+    """Skill activation redelivery replays persisted output without rereading the source."""
     _, store, source, agent = make_durable_skill_agent(mock_llm, skill)
     catalog = agent.discover_skill_catalog(
         Mock(spec=WorkflowActivityContext), {"instance_id": "run-1"}
@@ -511,6 +518,7 @@ def test_transient_skill_error_propagates_for_activity_retry(
 
 
 def test_cached_skill_error_survives_redelivery(mock_llm: Mock, skill: Skill) -> None:
+    """Redelivery replays a sanitized cached failure instead of retrying the source."""
     _, store, source, agent = make_durable_skill_agent(mock_llm, skill)
     source.load_skill = AsyncMock(side_effect=RuntimeError("provider secret"))
     catalog = agent.discover_skill_catalog(
@@ -531,6 +539,7 @@ def test_cached_skill_error_survives_redelivery(mock_llm: Mock, skill: Skill) ->
 def test_unexpected_skill_tool_failure_is_redacted(
     mock_llm: Mock, skill: Skill
 ) -> None:
+    """Unexpected skill failures expose a safe message rather than provider secrets."""
     _, _, _, agent = make_durable_skill_agent(mock_llm, skill)
     catalog = agent.discover_skill_catalog(
         Mock(spec=WorkflowActivityContext), {"instance_id": "run-1"}
@@ -666,6 +675,7 @@ def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
 def test_run_tool_routes_skill_calls_and_enforces_activation(
     mock_llm: Mock, skill: Skill
 ) -> None:
+    """Resource reads fail before activation and succeed after loading the skill."""
     agent = make_agent(mock_llm, [skill])
     agent._infra.get_state = Mock(return_value=MagicMock(messages=[]))
     assert agent._skill_runtime is not None

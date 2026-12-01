@@ -15,6 +15,7 @@ from dapr_agents.skills._tools import build_skill_tools
 
 
 def test_skill_tools_have_stable_names_and_argument_schemas() -> None:
+    """Model-facing skill tool names and input fields are part of the stable contract."""
     load_tool, read_tool = build_skill_tools()
 
     assert load_tool.name == "load_skill"

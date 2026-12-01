@@ -24,6 +24,7 @@ from dapr_agents.skills import (
 
 
 def test_skill_metadata_keeps_stable_frontmatter_fields_top_level() -> None:
+    """Known frontmatter fields remain typed fields while unknown data is preserved."""
     metadata = SkillMetadata(
         name="incident-investigation",
         description="Investigate incidents.",
