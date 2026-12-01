@@ -69,7 +69,7 @@ _FRONTMATTER_DELIMITERS = frozenset((_FRONTMATTER_OPENING, b"..."))
 _UTF8_ENCODING = "utf-8"
 _BINARY_READ_MODE = "rb"
 _DEFAULT_MEDIA_TYPE = "application/octet-stream"
-_SNAPSHOT_VERSION = 1
+_SNAPSHOT_VERSION = 2
 _SNAPSHOT_ID_PREFIX = "sha256:"
 _SNAPSHOT_ID_HEX_LENGTH = hashlib.sha256().digest_size * 2
 _SNAPSHOT_VERSION_KEY = "version"
@@ -131,19 +131,15 @@ def _filesystem_access_error(
 
 @dataclass(frozen=True)
 class _FileSignature:
-    """Identity and size information for one regular filesystem file."""
+    """Portable metadata persisted in a filesystem snapshot manifest."""
 
     resolved_path: str
-    device: int
-    inode: int
     size: int
     modified_ns: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "resolved_path": self.resolved_path,
-            "device": self.device,
-            "inode": self.inode,
             "size": self.size,
             "modified_ns": self.modified_ns,
         }
@@ -153,7 +149,7 @@ class _FileSignature:
         if not isinstance(value, dict):
             raise ValueError("invalid filesystem signature")
         resolved_path = value.get("resolved_path")
-        fields = ("device", "inode", "size", "modified_ns")
+        fields = ("size", "modified_ns")
         if not isinstance(resolved_path, str) or not Path(resolved_path).is_absolute():
             raise ValueError("invalid filesystem signature")
         if any(
@@ -339,7 +335,7 @@ class FileSystemSkillSource:
         return await asyncio.to_thread(self._record_from_snapshot, snapshot_id, name)
 
     def _discover_sync(self) -> str:
-        """Discover skills and return the digest of their snapshot manifest."""
+        """Discover skills and return the canonical snapshot-manifest digest."""
         records = self._discover_records_sync()
         manifest = self._encode_snapshot(records.values())
         snapshot_id = self._snapshot_id(manifest)
@@ -581,12 +577,16 @@ class FileSystemSkillSource:
         max_bytes: int,
     ) -> bytes:
         """Read a validated snapshot file through a descriptor."""
-        file_descriptor, _ = self._open_snapshot_file(root, signature, skill_name, path)
+        file_descriptor, _, live_stat = self._open_snapshot_file(
+            root, signature, skill_name, path
+        )
 
         try:
             file_stat = os.fstat(file_descriptor)
-            if not stat.S_ISREG(file_stat.st_mode) or not self._stat_matches(
-                signature, file_stat
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or not self._snapshot_stat_matches(signature, file_stat)
+                or not self._live_stat_matches(live_stat, file_stat)
             ):
                 raise SkillAccessError(skill_name=skill_name, path=path)
 
@@ -702,11 +702,16 @@ class FileSystemSkillSource:
         signature: _FileSignature,
         skill_name: str,
         path: str,
-    ) -> tuple[int, Path]:
-        """Open a signed file relative to its configured root."""
-        return self._open_relative_path(
-            root, Path(signature.resolved_path), skill_name, path
+    ) -> tuple[int, Path, os.stat_result]:
+        """Open a signed file and retain live identity for TOCTOU validation."""
+        target = Path(signature.resolved_path)
+        live_stat = target.stat()
+        if not stat.S_ISREG(live_stat.st_mode):
+            raise SkillUnsafePathError(skill_name=skill_name, path=path)
+        file_descriptor, opened_path = self._open_relative_path(
+            root, target, skill_name, path
         )
+        return file_descriptor, opened_path, live_stat
 
     def _open_relative_path(
         self, root: Path, target: Path, skill_name: str, path: str
@@ -748,42 +753,42 @@ class FileSystemSkillSource:
 
     @staticmethod
     def _assert_signature(signature: _FileSignature) -> None:
-        """Raise if a live file no longer matches its recorded signature."""
+        """Raise if a live file no longer matches its portable snapshot metadata."""
         path = Path(signature.resolved_path)
         current = path.stat()
-        if not stat.S_ISREG(current.st_mode) or not FileSystemSkillSource._stat_matches(
-            signature, current
-        ):
+        if not stat.S_ISREG(
+            current.st_mode
+        ) or not FileSystemSkillSource._snapshot_stat_matches(signature, current):
             raise SkillAccessError(path=str(path))
 
     @staticmethod
-    def _stat_matches(expected: _FileSignature, file_stat: os.stat_result) -> bool:
+    def _snapshot_stat_matches(
+        expected: _FileSignature, file_stat: os.stat_result
+    ) -> bool:
+        """Compare the portable metadata persisted in a snapshot manifest."""
         return (
-            expected.device == file_stat.st_dev
-            and expected.inode == file_stat.st_ino
-            and expected.size == file_stat.st_size
+            expected.size == file_stat.st_size
             and expected.modified_ns == file_stat.st_mtime_ns
         )
 
     @staticmethod
+    def _live_stat_matches(expected: os.stat_result, actual: os.stat_result) -> bool:
+        """Compare local file identity across a path check and descriptor open."""
+        return expected.st_dev == actual.st_dev and expected.st_ino == actual.st_ino
+
+    @staticmethod
     def _file_signature(path: Path) -> _FileSignature:
-        """Capture the identity and size attributes used for snapshot validation."""
+        """Capture portable metadata used for snapshot validation."""
         resolved = path.resolve(strict=True)
         file_stat = resolved.stat()
 
         if not stat.S_ISREG(file_stat.st_mode):
             raise SkillUnsafePathError(path=str(path))
-        return _FileSignature(
-            str(resolved),
-            file_stat.st_dev,
-            file_stat.st_ino,
-            file_stat.st_size,
-            file_stat.st_mtime_ns,
-        )
+        return _FileSignature(str(resolved), file_stat.st_size, file_stat.st_mtime_ns)
 
     @staticmethod
     def _snapshot_id(manifest: str) -> str:
-        """Return the stable digest ID for a canonical snapshot manifest."""
+        """Return the stable ID derived from a canonical snapshot manifest digest."""
         digest = hashlib.sha256(manifest.encode(_UTF8_ENCODING)).hexdigest()
         return f"{_SNAPSHOT_ID_PREFIX}{digest}"
 

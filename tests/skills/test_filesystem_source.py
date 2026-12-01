@@ -12,11 +12,13 @@
 #
 
 import errno
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from dapr_agents.skills._sources import filesystem as filesystem_source
 from dapr_agents.skills import (
     MAX_INSTRUCTIONS_BYTES,
     MAX_RESOURCE_BYTES,
@@ -125,6 +127,7 @@ async def test_permanent_filesystem_errors_are_not_retryable(
 def test_skill_paths_are_normalized_and_deduplicated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Normalize relative, trailing-slash, and home-relative aliases to one root."""
     root = tmp_path / "skills"
     root.mkdir()
     monkeypatch.chdir(tmp_path)
@@ -136,6 +139,7 @@ def test_skill_paths_are_normalized_and_deduplicated(
 
 
 def test_skill_path_symlink_aliases_are_normalized(tmp_path: Path) -> None:
+    """Deduplicate configured roots after resolving a directory symlink alias."""
     root = tmp_path / "skills"
     root.mkdir()
     alias = tmp_path / "skills-alias"
@@ -151,6 +155,7 @@ def test_skill_path_symlink_aliases_are_normalized(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_discovery_deduplicates_roots_and_obeys_depth(tmp_path: Path) -> None:
+    """Discover the root skill once while excluding skills beyond max_depth."""
     _write_skill(tmp_path, "direct-skill")
     _write_skill(tmp_path / "group", "nested-skill")
     (tmp_path / "not-a-skill").mkdir()
@@ -180,6 +185,7 @@ async def test_discovery_supports_multiple_roots(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_discovery_deduplicates_in_root_symlink_aliases(tmp_path: Path) -> None:
+    """Avoid discovering the same skill again through an in-root directory alias."""
     _write_skill(tmp_path, "linked-skill")
     alias = tmp_path / "alias"
     try:
@@ -450,6 +456,7 @@ async def test_external_resource_symlink_is_rejected_during_discovery(
 async def test_persisted_snapshot_reopens_with_a_new_source_instance(
     tmp_path: Path,
 ) -> None:
+    """Reopen the run catalog and source-backed bytes on a fresh adapter."""
     skill_dir = _write_skill(tmp_path, "replayable-skill")
     resource = skill_dir / "reference.txt"
     resource.write_text("stable", encoding="utf-8")
@@ -471,9 +478,9 @@ async def test_persisted_snapshot_reopens_with_a_new_source_instance(
 
 
 @pytest.mark.asyncio
-async def test_snapshot_ids_are_content_digests(tmp_path: Path) -> None:
+async def test_snapshot_ids_are_manifest_digests(tmp_path: Path) -> None:
+    """Expose snapshot IDs as SHA-256 digests of canonical manifests."""
     _write_skill(tmp_path, "replayable-skill")
-
     snapshot_id = await FileSystemSkillSource([tmp_path]).resolve_snapshot()
 
     assert snapshot_id.startswith("sha256:")
@@ -481,7 +488,46 @@ async def test_snapshot_ids_are_content_digests(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_snapshot_manifest_ignores_worker_local_file_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker-local device and inode changes do not alter a snapshot ID."""
+    _write_skill(tmp_path, "portable-skill")
+    source = FileSystemSkillSource([tmp_path])
+    snapshot_id = await source.resolve_snapshot()
+    original_stat = filesystem_source.os.stat
+
+    class DifferentWorkerStat:
+        def __init__(self, current: os.stat_result) -> None:
+            self._current = current
+
+        @property
+        def st_dev(self) -> int:
+            return self._current.st_dev + 1
+
+        @property
+        def st_ino(self) -> int:
+            return self._current.st_ino + 1
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._current, name)
+
+    def different_worker_identity(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *args: Any,
+        **kwargs: Any,
+    ) -> DifferentWorkerStat:
+        return DifferentWorkerStat(original_stat(path, *args, **kwargs))
+
+    monkeypatch.setattr(filesystem_source.os, "stat", different_worker_identity)
+    restarted = FileSystemSkillSource([tmp_path])
+
+    assert await restarted.resolve_snapshot(snapshot_id=snapshot_id) == snapshot_id
+
+
+@pytest.mark.asyncio
 async def test_snapshot_digest_includes_source_configuration(tmp_path: Path) -> None:
+    """Keep roots and source limits part of the snapshot-manifest digest."""
     first_root = tmp_path / "first"
     second_root = tmp_path / "second"
     first_root.mkdir()
@@ -499,6 +545,7 @@ async def test_snapshot_digest_includes_source_configuration(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_snapshot_digest_rejects_catalog_changes(tmp_path: Path) -> None:
+    """Reject replay when discovered skill metadata changes after snapshotting."""
     skill_dir = _write_skill(tmp_path, "replayable-skill")
     source = FileSystemSkillSource([tmp_path])
     snapshot_id = await source.resolve_snapshot()
@@ -518,6 +565,7 @@ async def test_snapshot_digest_rejects_catalog_changes(tmp_path: Path) -> None:
 async def test_snapshot_reopens_and_rejects_unavailable_source(
     tmp_path: Path,
 ) -> None:
+    """Reopen a valid snapshot but fail closed when its source disappears."""
     _write_skill(tmp_path, "replayable-skill")
     source = FileSystemSkillSource([tmp_path])
     snapshot_id = await source.resolve_snapshot()
@@ -536,6 +584,7 @@ async def test_snapshot_reopens_and_rejects_unavailable_source(
 
 @pytest.mark.asyncio
 async def test_resource_mutation_after_snapshot_fails_closed(tmp_path: Path) -> None:
+    """Reject resource reads after the pinned resource metadata changes."""
     skill_dir = _write_skill(tmp_path, "stable-skill")
     resource = skill_dir / "reference.txt"
     resource.write_text("initial", encoding="utf-8")
@@ -550,3 +599,43 @@ async def test_resource_mutation_after_snapshot_fails_closed(tmp_path: Path) -> 
 
     with pytest.raises(SkillAccessError):
         await adapter.read_resource("run-1", "stable-skill", "reference.txt", catalog)
+
+
+@pytest.mark.asyncio
+async def test_resource_open_rejects_file_replacement_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject a file replacement between live validation and descriptor open."""
+    skill_dir = _write_skill(tmp_path, "toctou-skill")
+    resource = skill_dir / "reference.txt"
+    resource.write_text("stable", encoding="utf-8")
+    source = FileSystemSkillSource([tmp_path])
+    snapshot_id = await source.resolve_snapshot()
+    original_open = FileSystemSkillSource._open_relative_path
+    original_bytes = resource.read_bytes()
+    original_stat = resource.stat()
+
+    def replace_before_open(
+        current_source: FileSystemSkillSource,
+        root: Path,
+        target: Path,
+        skill_name: str,
+        path: str,
+    ) -> tuple[int, Path]:
+        replacement = resource.with_name("replacement.txt")
+        replacement.write_bytes(original_bytes)
+        os.utime(
+            replacement,
+            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+        )
+        os.replace(replacement, resource)
+        return original_open(current_source, root, target, skill_name, path)
+
+    monkeypatch.setattr(
+        FileSystemSkillSource, "_open_relative_path", replace_before_open
+    )
+
+    with pytest.raises(SkillAccessError):
+        await source.read_resource(
+            "toctou-skill", "reference.txt", snapshot_id=snapshot_id
+        )
