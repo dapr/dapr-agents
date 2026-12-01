@@ -32,11 +32,8 @@ from dapr_agents.skills import (
     SkillTransientAccessError,
     SkillUnsupportedMediaTypeError,
 )
-from dapr_agents.skills._runtime import (
-    LoadSkillResult,
-    ReadSkillResourceResult,
-    SkillRuntimeAdapter,
-)
+from dapr_agents.skills._runtime import SkillRuntimeAdapter
+from dapr_agents.skills._tools import LoadSkillResult, ReadSkillResourceResult
 
 
 class InMemorySource:

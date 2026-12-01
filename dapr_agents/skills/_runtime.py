@@ -21,12 +21,13 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel
 
 from dapr_agents.skills._constants import (
     LOAD_SKILL_TOOL_NAME,
     READ_SKILL_RESOURCE_TOOL_NAME,
 )
+from dapr_agents.skills._tools import LoadSkillResult, ReadSkillResourceResult
 from dapr_agents.skills.errors import (
     SkillAccessError,
     SkillCatalogError,
@@ -78,36 +79,6 @@ def _skill_metadata(skill: Skill) -> SkillMetadata:
         metadata=dict(skill.metadata),
         extra_frontmatter=dict(skill.extra_frontmatter),
     )
-
-
-class LoadSkillResult(BaseModel):
-    """Structured model-facing result returned by ``load_skill``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: StrictStr = Field(description="Name of the skill.")
-    instructions: StrictStr = Field(description="Instructions for the skill.")
-    available_resources: list[StrictStr] = Field(
-        default_factory=list,
-        description="Relative paths of resources that can be read for the skill.",
-    )
-
-
-class ReadSkillResourceResult(BaseModel):
-    """Structured model-facing result returned by ``read_skill_resource``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: StrictStr = Field(description="Name of the skill containing the resource.")
-    path: StrictStr = Field(
-        description="Relative path of the resource within the skill."
-    )
-    media_type: StrictStr = Field(description="Media type of the resource content.")
-    encoding: StrictStr = Field(
-        default="utf-8",
-        description="Character encoding of the content; defaults to UTF-8.",
-    )
-    content: StrictStr = Field(description="Text content of the resource.")
 
 
 @dataclass(frozen=True)
