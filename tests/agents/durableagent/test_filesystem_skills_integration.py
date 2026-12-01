@@ -90,6 +90,7 @@ def dapr_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_filesystem_source_works_through_durable_catalog_and_tools(
     tmp_path: Path,
 ) -> None:
+    """Durable catalog snapshots reject mutated resources while allowing new runs."""
     root = tmp_path / "skills"
     skill_dir = _write_skill(root, "incident-response", "Respond to incidents.")
     resource = skill_dir / "references" / "runbook.md"
@@ -147,6 +148,7 @@ def test_filesystem_source_works_through_durable_catalog_and_tools(
 
 
 def test_duplicate_names_fail_through_durable_catalog(tmp_path: Path) -> None:
+    """Duplicate filesystem skill names must fail during durable discovery."""
     first = tmp_path / "first"
     second = tmp_path / "second"
     _write_skill(first, "same-skill", "First.")

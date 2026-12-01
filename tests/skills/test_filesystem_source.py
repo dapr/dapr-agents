@@ -97,6 +97,7 @@ def test_source_rejects_invalid_configuration(tmp_path: Path) -> None:
 async def test_transient_filesystem_errors_are_retryable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int
 ) -> None:
+    """Retryable filesystem errno values become transient public access errors."""
     source = FileSystemSkillSource([tmp_path])
 
     def fail_discovery() -> str:
@@ -113,6 +114,7 @@ async def test_transient_filesystem_errors_are_retryable(
 async def test_permanent_filesystem_errors_are_not_retryable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int
 ) -> None:
+    """Permanent filesystem errno values remain non-retryable access errors."""
     source = FileSystemSkillSource([tmp_path])
 
     def fail_discovery() -> str:
@@ -202,6 +204,7 @@ async def test_discovery_deduplicates_in_root_symlink_aliases(tmp_path: Path) ->
 async def test_frontmatter_is_typed_and_unknown_fields_are_preserved(
     tmp_path: Path,
 ) -> None:
+    """Known frontmatter is typed while unrecognized fields remain available."""
     _write_skill(
         tmp_path,
         "incident-investigation",
@@ -273,6 +276,7 @@ async def test_missing_frontmatter_fails_closed(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_activation_and_resource_reads_are_lazy(tmp_path: Path) -> None:
+    """Discovery lists resources without reading bytes until an exact read."""
     skill_dir = _write_skill(tmp_path, "lazy-skill", instructions="Use the guide.")
     resource_path = skill_dir / "docs" / "guide.data"
     resource_path.parent.mkdir()
@@ -369,6 +373,7 @@ async def test_missing_and_non_regular_resources_are_not_read(tmp_path: Path) ->
 async def test_in_skill_symlink_is_allowed_but_escape_is_rejected(
     tmp_path: Path,
 ) -> None:
+    """Symlinks may target files inside the skill but never escape its root."""
     skill_dir = _write_skill(tmp_path, "safe-skill")
     target = skill_dir / "target.txt"
     target.write_text("inside", encoding="utf-8")
@@ -395,6 +400,7 @@ async def test_in_skill_symlink_is_allowed_but_escape_is_rejected(
 async def test_binary_bytes_remain_available_to_the_core_runtime(
     tmp_path: Path,
 ) -> None:
+    """The filesystem source preserves binary bytes for runtime media validation."""
     skill_dir = _write_skill(tmp_path, "binary-skill")
     (skill_dir / "data.bin").write_bytes(b"\x00\xff")
 
@@ -419,6 +425,7 @@ async def test_duplicate_skill_names_fail_at_source_discovery(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_skill_document_symlink_escape_is_rejected(tmp_path: Path) -> None:
+    """The canonical skill document must remain inside its configured root."""
     root = tmp_path / "skills"
     skill_dir = root / "escaped-skill"
     skill_dir.mkdir(parents=True)
@@ -440,6 +447,7 @@ async def test_skill_document_symlink_escape_is_rejected(tmp_path: Path) -> None
 async def test_external_resource_symlink_is_rejected_during_discovery(
     tmp_path: Path,
 ) -> None:
+    """Discovery rejects resource symlinks whose targets leave the skill tree."""
     skill_dir = _write_skill(tmp_path, "safe-skill")
     outside = tmp_path / "outside.txt"
     outside.write_text("outside", encoding="utf-8")
