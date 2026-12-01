@@ -49,7 +49,7 @@ from dapr_agents.skills.models import (
 from dapr_agents.skills.source import SkillSource
 
 # These names are part of the persisted tool-history protocol. They are
-# deliberately explicit rather than generic aliases: history restoration must
+# deliberately explicit rather than generic aliases: history rehydration must
 # distinguish an activation result from a resource result before accepting a
 # cached value. The leading underscore keeps these implementation details
 # private to the skills package.
@@ -374,7 +374,7 @@ class SkillRuntimeAdapter:
         with run_cache.lock:
             # Rehydrate before checking the cache so worker restart can reuse
             # previously validated activation results.
-            self._restore_history(run_cache, history)
+            self._rehydrate_history(run_cache, history)
             cached = run_cache.loaded.get(name)
             if cached is not None:
                 return cached
@@ -446,7 +446,7 @@ class SkillRuntimeAdapter:
             with run_cache.lock:
                 # Rehydrate before checking the cache so worker restart can reuse
                 # previously validated resource results and budget usage.
-                self._restore_history(run_cache, history)
+                self._rehydrate_history(run_cache, history)
                 cached = run_cache.resources.get((name, path))
                 if cached is not None:
                     return cached
@@ -679,28 +679,28 @@ class SkillRuntimeAdapter:
         )
 
     @staticmethod
-    def _restore_history(run_cache: _RunCache, history: Sequence[Any] | None) -> None:
+    def _rehydrate_history(run_cache: _RunCache, history: Sequence[Any] | None) -> None:
         """Rehydrate skill activation and resource state from conversation history.
 
-        The conversation layer supplies the reconstructed history. Restore
+        The conversation layer supplies the reconstructed history. Rehydrate
         successful ``load_skill`` results in a first pass so a resource result
         cannot bypass activation merely because messages were recorded out of
         order. The second pass can then validate resource provenance and
-        byte budgets against the restored activation state.
+        byte budgets against the rehydrated activation state.
         """
         if run_cache.history_rehydrated or not history:
             return
 
         for message in history:
             if SkillRuntimeAdapter._message_name(message) == LOAD_SKILL_TOOL_NAME:
-                SkillRuntimeAdapter._restore_history_message(run_cache, message)
+                SkillRuntimeAdapter._rehydrate_history_message(run_cache, message)
 
         for message in history:
             if (
                 SkillRuntimeAdapter._message_name(message)
                 == READ_SKILL_RESOURCE_TOOL_NAME
             ):
-                SkillRuntimeAdapter._restore_history_message(run_cache, message)
+                SkillRuntimeAdapter._rehydrate_history_message(run_cache, message)
         run_cache.history_rehydrated = True
 
     @staticmethod
@@ -716,8 +716,8 @@ class SkillRuntimeAdapter:
         return SkillRuntimeAdapter._message_field(message, "name")
 
     @staticmethod
-    def _restore_history_message(run_cache: _RunCache, message: Any) -> None:
-        """Restore one valid skill tool result from conversation history."""
+    def _rehydrate_history_message(run_cache: _RunCache, message: Any) -> None:
+        """Rehydrate one valid skill tool result from conversation history."""
         name = SkillRuntimeAdapter._message_field(message, "name")
         # Ignore unrelated tool messages; only skill results can rebuild this cache.
         if name not in {
@@ -726,7 +726,7 @@ class SkillRuntimeAdapter:
         }:
             return
         content = SkillRuntimeAdapter._message_field(message, "content")
-        # Only serialized structured results are eligible for history hydration.
+        # Only serialized structured results are eligible for history rehydration.
         if not isinstance(content, str):
             return
 
