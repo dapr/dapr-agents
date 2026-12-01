@@ -156,11 +156,15 @@ class _RunCache:
 
 
 class _DirectSkillSource:
-    """Adapt one direct in-memory ``Skill`` to the ``SkillSource`` protocol."""
+    """Adapt one direct in-memory ``Skill`` to the ``SkillSource`` protocol.
+
+    The adapter stores a deep copy so later mutations to the skill cannot change
+    catalog-discovery, skill-loading, or resource-read results.
+    """
 
     def __init__(self, skill: Skill) -> None:
-        self._skill = skill
-        self.source_id = f"direct:{skill.name}"
+        self._skill = skill.model_copy(deep=True)
+        self.source_id = f"direct:{self._skill.name}"
 
     async def resolve_snapshot(self, *, snapshot_id: str | None = None) -> str:
         self._validate_snapshot(snapshot_id)

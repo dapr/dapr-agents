@@ -361,6 +361,24 @@ async def test_direct_metadata_is_materialized_before_catalog_discovery(
 
 
 @pytest.mark.asyncio
+async def test_direct_skill_copy_isolated_from_caller_mutations(skill: Skill) -> None:
+    """Direct skill results remain stable after the configured object is mutated."""
+    adapter = SkillRuntimeAdapter([skill])
+    catalog = await adapter.discover_catalog()
+
+    skill.instructions = "Mutated instructions."
+    skill.resources["references/checklist.md"].content = "# Mutated checklist"
+
+    loaded = await adapter.load("run-1", skill.name, catalog)
+    resource = await adapter.read_resource(
+        "run-1", skill.name, "references/checklist.md", catalog
+    )
+
+    assert loaded.instructions == "Follow the checklist."
+    assert resource.content == "# Checklist"
+
+
+@pytest.mark.asyncio
 async def test_duplicate_skill_names_fail_closed(skill: Skill) -> None:
     duplicate = skill.model_copy(update={"description": "different"})
 
