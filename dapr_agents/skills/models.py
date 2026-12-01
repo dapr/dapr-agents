@@ -35,6 +35,7 @@ _SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 def _content_size(content: str | bytes) -> int:
+    """Count UTF-8 bytes in caller-provided content; does not limit input."""
     return len(content.encode("utf-8")) if isinstance(content, str) else len(content)
 
 
