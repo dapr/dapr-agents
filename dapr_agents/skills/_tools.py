@@ -26,20 +26,29 @@ from dapr_agents.tool.base import AgentTool
 
 
 class LoadSkillArguments(BaseModel):
+    """Arguments accepted by the model-facing load_skill tool."""
+
     model_config = ConfigDict(extra="forbid")
 
-    name: StrictStr
+    name: StrictStr = Field(description="Name of the available skill to activate.")
 
 
 class ReadSkillResourceArguments(BaseModel):
+    """Arguments accepted by the model-facing read_skill_resource tool."""
+
     model_config = ConfigDict(extra="forbid")
 
-    name: StrictStr
-    path: StrictStr
+    name: StrictStr = Field(description="Name of the activated skill.")
+    path: StrictStr = Field(
+        description=(
+            "Relative resource path listed in the activated skill's "
+            "`available_resources` list."
+        )
+    )
 
 
 class LoadSkillResult(BaseModel):
-    """Structured model-facing result returned by ``load_skill``."""
+    """Structured result returned by the model-facing load_skill tool."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -52,7 +61,7 @@ class LoadSkillResult(BaseModel):
 
 
 class ReadSkillResourceResult(BaseModel):
-    """Structured model-facing result returned by ``read_skill_resource``."""
+    """Structured result returned by the model-facing read_skill_resource tool."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -69,11 +78,12 @@ class ReadSkillResourceResult(BaseModel):
 
 
 def _skill_tool_placeholder(**_: Any) -> None:
+    """Placeholder callable; the skill runtime performs dispatch."""
     raise SkillAccessError()
 
 
 def build_skill_tools() -> tuple[AgentTool, AgentTool]:
-    """Build the model-facing tools routed by the durable skill runtime."""
+    """Build the model-facing tools routed by the skill runtime."""
     return (
         AgentTool(
             name=LOAD_SKILL_TOOL_NAME,
