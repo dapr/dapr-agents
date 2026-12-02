@@ -23,23 +23,20 @@ class SkillSource(Protocol):
     """Async source for discovering and reading Agent Skills.
 
     Implementations return skill models and may raise public ``SkillError``
-    subclasses. Temporary source failures should raise
-    ``SkillTransientAccessError`` so callers can apply retry policies. Unexpected
-    exceptions are classified and redacted by the runtime.
+    subclasses. Temporary failures should raise ``SkillTransientAccessError`` so
+    callers can retry; unexpected exceptions are classified and redacted by the
+    runtime.
 
-    The configuration that adds a source owns its non-empty ``source_id``
-    value. The source instance may receive it through its constructor or
-    expose it as a configured attribute. Use it whenever multiple instances
-    of the same source implementation class are configured, or when replay
-    must survive source implementation renames or moves. The ID is a stable,
-    non-secret logical source identity; it must remain unchanged for active
-    or replayable workflows. Sources without an explicit ID use the qualified
-    source implementation class name as a compatibility fallback, and duplicate
-    fallback identities fail closed. Source methods are not model-facing tools.
+    Each configured source must have a non-empty, stable, non-secret
+    ``source_id``. It must remain unchanged for active or replayable workflows
+    and should be explicit when multiple instances are configured or
+    implementations may move. The source may receive it through its constructor
+    or expose it as configured state. Without an explicit ID, the qualified
+    implementation class name is used as a fallback; duplicate fallback IDs
+    fail closed. Source methods are not model-facing tools.
 
-    For every operation that accepts ``snapshot_id``, ``None`` means the
-    source's current catalog snapshot. A supplied snapshot ID must be honored
-    exactly and must not be silently replaced.
+    For every operation accepting ``snapshot_id``, ``None`` means the source's
+    current catalog snapshot. Supplied IDs must be honored exactly.
     """
 
     async def resolve_snapshot(self, *, snapshot_id: str | None = None) -> str:
