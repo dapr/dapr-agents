@@ -37,15 +37,17 @@ class SkillSource(Protocol):
     source implementation class name as a compatibility fallback, and duplicate
     fallback identities fail closed. Source methods are not model-facing tools.
 
-    Every operation must honor the supplied snapshot ID and must not silently
-    substitute a different snapshot.
+    For every operation that accepts ``snapshot_id``, ``None`` means the
+    source's current catalog snapshot. A supplied snapshot ID must be honored
+    exactly and must not be silently replaced.
     """
 
     async def resolve_snapshot(self, *, snapshot_id: str | None = None) -> str:
-        """Resolve and validate a skill snapshot ID.
+        """Resolve and validate the snapshot ID used by a source operation.
 
-        ``None`` selects the current snapshot. A supplied ID must be validated
-        and either returned as a usable, non-empty snapshot ID or rejected.
+        ``None`` selects the source's current catalog snapshot. A supplied ID
+        must be validated and either returned as a usable, non-empty snapshot
+        ID or rejected.
 
         Raises:
             SkillCatalogError: If the snapshot ID is invalid or unavailable.
@@ -57,11 +59,11 @@ class SkillSource(Protocol):
     async def list_metadata(
         self, *, snapshot_id: str | None = None
     ) -> Sequence[SkillMetadata]:
-        """Return skill metadata from the selected skill catalog.
+        """Return metadata for all skills in the resolved catalog snapshot.
 
-        Return an empty sequence when the skill catalog contains no
-        discoverable skills. Resource inventories may remain unavailable and
-        be resolved lazily later.
+        Return an empty sequence when no discoverable skills exist. Resource
+        inventories need not be available from this operation and may be
+        resolved lazily later.
 
         Raises:
             SkillCatalogError: If the skill catalog is invalid or malformed.
@@ -73,7 +75,8 @@ class SkillSource(Protocol):
     async def load_skill(self, name: str, *, snapshot_id: str | None = None) -> Skill:
         """Load one skill's instructions and resource metadata.
 
-        The returned skill name must match ``name``. Resource contents may be
+        The skill is loaded from the resolved catalog snapshot. The returned
+        skill name must match ``name``. Resource contents may be
         omitted when the source supports lazy resource loading.
 
         Raises:
@@ -91,10 +94,10 @@ class SkillSource(Protocol):
         *,
         snapshot_id: str | None = None,
     ) -> SkillResource:
-        """Read the content of one resource belonging to a named skill.
+        """Read one resource from the resolved catalog snapshot.
 
         The returned resource path must match ``path`` and belong to ``name``.
-        The source must validate the path and honor the selected snapshot.
+        The source must validate the path and honor the resolved snapshot.
 
         Raises:
             SkillNotFoundError: If the skill or resource is absent.
