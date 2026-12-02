@@ -20,7 +20,7 @@ from .agent import (
     ToolExecutionMode,
     OrchestrationMode,
 )
-from .workflow import DaprWorkflowStatus
+from .workflow import DaprWorkflowStatus, WorkflowRunStart
 from .exceptions import (
     AgentError,
     AgentToolExecutorError,
@@ -74,6 +74,7 @@ __all__ = [
     "ToolExecutionMode",
     "OrchestrationMode",
     "DaprWorkflowStatus",
+    "WorkflowRunStart",
     "AgentError",
     "AgentToolExecutorError",
     "FunCallBuilderError",

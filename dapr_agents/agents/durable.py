@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -114,6 +115,7 @@ from dapr_agents.types import (
     UserMessage,
     ToolMessage,
     AssistantMessage,
+    WorkflowRunStart,
     WorkflowStateConflictError,
 )
 from dapr_agents.types.streaming import (
@@ -122,6 +124,7 @@ from dapr_agents.types.streaming import (
     StreamChunkType,
 )
 from dapr_agents.types.tools import ToolExecutionRecord, ToolExecutionStatus
+from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.utils.serialization import serialize_tool_result
 from dapr_agents.workflow.decorators import message_router, workflow_entry
 from dapr_agents.workflow.utils.grpc import apply_grpc_options
@@ -324,6 +327,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         configuration: Optional[RuntimeSubscriptionConfig] = None,
         hooks: Optional[Hooks] = None,
         mcp: Optional[AgentMCPConfig] = None,
+        tool_call_headers: Optional[
+            Callable[[WorkflowRunStart], Mapping[str, str]]
+        ] = None,
     ) -> None:
         """
         Initialize behavior, infrastructure, and workflow runtime.
@@ -373,6 +379,20 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 (default), all MCPServer resources found in the sidecar metadata
                 are connected with default timeouts.  Pass
                 ``AgentMCPConfig(enabled=False)`` to disable auto-discovery.
+            tool_call_headers: Optional callable deriving HTTP headers for a
+                run's tool calls from its start event (``WorkflowRunStart``:
+                instance and execution IDs, tags). When set, every
+                ``run_tool`` activity is scheduled with the run's own history
+                propagated to it (``PropagationScope.OWN_HISTORY``), the
+                callable runs inside the activity, and the headers it returns
+                are added to every HTTP request the tool call makes through
+                ``MCPClient`` (SSE or streamable HTTP), ``DaprHTTPClient`` or
+                ``dapr_agents.tool.get_tool_call_headers()``. Return an empty
+                mapping to send none. Tools that run as workflows (MCPServer
+                auto-discovery, agents as tools) and executor runs are not
+                covered. Propagation sends the run's history so far with each
+                tool call, so leave this unset unless a tool needs it. Header
+                values are never logged.
         """
         # Mark orchestrators to filtered out when other orchestrators query for available agents
         if execution and execution.orchestration_mode:
@@ -438,6 +458,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         self._registered = False
         self._started = False
         self._hooks: Optional[Hooks] = hooks
+        self._tool_call_headers: Optional[
+            Callable[[WorkflowRunStart], Mapping[str, str]]
+        ] = tool_call_headers
         # Activation callbacks registered by extensions via add_activation().
         # The AgentRunner fires each one exactly once when this agent is first
         # hosted (serve/subscribe/register_routes/workflow/run). The window is
@@ -1003,10 +1026,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                         (
                                             "activity",
                                             lambda activity_input=activity_input: (
-                                                ctx.call_activity(
-                                                    self._activity_name(self.run_tool),
-                                                    input=activity_input,
-                                                    retry_policy=self._retry_policy,
+                                                self._schedule_run_tool(
+                                                    ctx, activity_input
                                                 )
                                             ),
                                             meta,
@@ -1019,11 +1040,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                     )
                                     activity_input["time"] = meta["dispatch_time"]
                                     activity_tasks.append(
-                                        ctx.call_activity(
-                                            self._activity_name(self.run_tool),
-                                            input=activity_input,
-                                            retry_policy=self._retry_policy,
-                                        )
+                                        self._schedule_run_tool(ctx, activity_input)
                                     )
 
                         all_tasks = workflow_tasks + activity_tasks
@@ -1294,6 +1311,39 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             ) from _workflow_exc
 
         return final_message
+
+    def _schedule_run_tool(
+        self, ctx: wf.DaprWorkflowContext, activity_input: Dict[str, Any]
+    ) -> Any:
+        """
+        Schedule one ``run_tool`` activity.
+
+        With ``tool_call_headers`` set, the run's own history is propagated to
+        the activity so it can read the start event the headers come from.
+        Propagation does not change which activities run or their order, so
+        turning it on or off is replay-safe.
+
+        Args:
+            ctx: The workflow context.
+            activity_input: The activity's input.
+
+        Returns:
+            The scheduled activity task.
+        """
+        if self._tool_call_headers is None:
+            return ctx.call_activity(
+                self._activity_name(self.run_tool),
+                input=activity_input,
+                retry_policy=self._retry_policy,
+            )
+        # OWN_HISTORY, although only the start event is needed: a scope that
+        # carries the start event alone is not in the SDK yet.
+        return ctx.call_activity(
+            self._activity_name(self.run_tool),
+            input=activity_input,
+            retry_policy=self._retry_policy,
+            propagation=wf.PropagationScope.OWN_HISTORY,
+        )
 
     # human-in-the-loop helpers
     def _request_approval(
@@ -3128,7 +3178,11 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             )
 
         async def _execute_tool() -> Any:
-            return await self.tool_executor.run_tool(fn_name, **args)
+            # Set inside the coroutine, so the tool call's own task sees the
+            # headers however _run_asyncio_task runs it. A failure deriving
+            # them fails this tool call like any other tool error.
+            with with_tool_call_headers(self._run_tool_headers(ctx)):
+                return await self.tool_executor.run_tool(fn_name, **args)
 
         try:
             result = self._run_asyncio_task(_execute_tool())
@@ -3156,6 +3210,44 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         # Print the tool result for visibility
         self.text_formatter.print_message(tool_result)
         return tool_result.model_dump()
+
+    def _run_tool_headers(self, ctx: wf.WorkflowActivityContext) -> Dict[str, str]:
+        """
+        Derive the HTTP headers for the tool call of one ``run_tool`` activity.
+
+        Args:
+            ctx: The ``run_tool`` activity's context.
+
+        Returns:
+            What ``tool_call_headers`` returns for the run's start event.
+            Empty when the option is not set, or when the run propagated no
+            start event to the activity (a sidecar without history
+            propagation, or an activity scheduled before the option was set).
+
+        Raises:
+            TypeError: If ``tool_call_headers`` returns a name or value that
+                is not a string.
+        """
+        if self._tool_call_headers is None:
+            return {}
+        start = WorkflowRunStart.from_activity(ctx)
+        if start is None:
+            logger.warning(
+                f"tool_call_headers is set but run {ctx.workflow_id} propagated "
+                "no start event to its run_tool activity; calling the tool "
+                "without headers"
+            )
+            return {}
+        headers = dict(self._tool_call_headers(start))
+        for name, value in headers.items():
+            # Checked here so a bad value never reaches a client, where an
+            # error message could echo it.
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise TypeError(
+                    "tool_call_headers must return string header names and "
+                    f"values; header {name!r} is not a string with a string value"
+                )
+        return headers
 
     def save_tool_results(
         self, ctx: wf.WorkflowActivityContext, payload: Dict[str, Any]
