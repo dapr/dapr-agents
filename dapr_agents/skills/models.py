@@ -26,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 
+# Default skill content limits in UTF-8 bytes.
 MAX_INSTRUCTIONS_BYTES = 64 * 1024
 MAX_RESOURCE_BYTES = 1024 * 1024
 MAX_RUN_RESOURCE_BYTES = 4 * 1024 * 1024
