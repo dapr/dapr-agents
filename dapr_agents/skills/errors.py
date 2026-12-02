@@ -15,7 +15,7 @@ from __future__ import annotations
 
 
 class SkillError(Exception):
-    """Base class for stable public Agent Skills error categories."""
+    """Base exception for stable public Agent Skills error categories."""
 
     category = "skill"
 
@@ -36,34 +36,50 @@ class SkillError(Exception):
 
 
 class SkillNotFoundError(SkillError):
+    """Raised when the requested skill cannot be found."""
+
     category = "not found"
 
 
 class SkillMalformedError(SkillError):
+    """Raised when skill metadata or content is malformed."""
+
     category = "malformed"
 
 
 class SkillUnsafePathError(SkillError):
+    """Raised when a skill resource path is unsafe or excluded."""
+
     category = "unsafe path"
 
 
 class SkillAccessError(SkillError):
+    """Raised when a skill source operation cannot access its content."""
+
     category = "access"
 
 
 class SkillTransientAccessError(SkillAccessError):
+    """Raised when a skill source operation may succeed after retrying."""
+
     category = "transient access"
 
 
 class SkillUnsupportedMediaTypeError(SkillError):
+    """Raised when a skill resource uses an unsupported media type."""
+
     category = "unsupported media type"
 
 
 class SkillSizeLimitError(SkillError):
+    """Raised when skill content exceeds a configured size limit."""
+
     category = "size limit"
 
 
 class SkillCatalogError(SkillError):
+    """Raised when a skill catalog is invalid or cannot be constructed."""
+
     category = "catalog"
 
 
