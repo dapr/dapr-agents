@@ -17,9 +17,20 @@ import math
 from enum import Enum
 from dataclasses import dataclass, field
 from numbers import Real
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Type, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Mapping,
+    Optional,
+    Type,
+    Union,
+)
 
 if TYPE_CHECKING:
+    from dapr.ext.workflow import WorkflowActivityContext
+
     from dapr_agents.workflow.utils.subscription import DedupeBackend, MessageContext
 
 
@@ -33,6 +44,52 @@ class DaprWorkflowStatus(str, Enum):
     TERMINATED = "terminated"  # Workflow was canceled or forcefully terminated
     SUSPENDED = "suspended"  # Workflow was temporarily paused
     PENDING = "pending"  # Workflow is waiting to start
+
+
+@dataclass(frozen=True)
+class WorkflowRunStart:
+    """
+    What a workflow run's start event records, as seen from one of its activities.
+
+    The activity sees it only when the run scheduled the activity with history
+    propagation (``propagation=PropagationScope.OWN_HISTORY`` or wider).
+
+    Attributes:
+        instance_id: The workflow instance ID.
+        execution_id: The ID of this execution of the instance; empty when
+            the start event does not carry one.
+        tags: The tags the run was started with.
+    """
+
+    instance_id: str
+    execution_id: str
+    tags: Mapping[str, str]
+
+    @classmethod
+    def from_activity(cls, ctx: WorkflowActivityContext) -> Optional[WorkflowRunStart]:
+        """
+        Read the start event of the run that scheduled this activity.
+
+        Args:
+            ctx: The activity's context.
+
+        Returns:
+            The run's start, or ``None`` when the run propagated no history to
+            this activity or the history holds no start event for the run.
+        """
+        history = ctx.get_propagated_history()
+        if history is None:
+            return None
+        for event in history.get_events_by_instance_id(ctx.workflow_id):
+            if not event.HasField("executionStarted"):
+                continue
+            started = event.executionStarted
+            return cls(
+                instance_id=ctx.workflow_id,
+                execution_id=started.workflowInstance.executionId.value,
+                tags=dict(started.tags),
+            )
+        return None
 
 
 @dataclass
