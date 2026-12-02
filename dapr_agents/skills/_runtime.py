@@ -112,17 +112,19 @@ class _RunCache:
     while durable history can rehydrate successful results after worker restart.
     """
 
-    loaded: dict[str, LoadSkillResult] = field(default_factory=dict)
-    resources: dict[tuple[str, str], ReadSkillResourceResult] = field(
+    skill_load_results: dict[str, LoadSkillResult] = field(default_factory=dict)
+    resource_read_results: dict[tuple[str, str], ReadSkillResourceResult] = field(
         default_factory=dict
     )
-    resource_bytes: int = 0
+    resource_bytes_used: int = 0
     history_rehydrated: bool = False
 
     lock: threading.Lock = field(default_factory=threading.Lock)
-    load_inflight: dict[str, Future[LoadSkillResult]] = field(default_factory=dict)
-    resource_inflight: dict[tuple[str, str], Future[ReadSkillResourceResult]] = field(
+    in_flight_skill_loads: dict[str, Future[LoadSkillResult]] = field(
         default_factory=dict
+    )
+    in_flight_resource_reads: dict[tuple[str, str], Future[ReadSkillResourceResult]] = (
+        field(default_factory=dict)
     )
 
 
@@ -346,16 +348,16 @@ class SkillRuntimeAdapter:
             # Rehydrate before checking the cache so worker restart can reuse
             # previously validated activation results.
             self._rehydrate_history(run_cache, history)
-            cached = run_cache.loaded.get(name)
+            cached = run_cache.skill_load_results.get(name)
             if cached is not None:
                 return cached
 
             # Register one in-flight load under the lock; later callers wait
             # for its result instead of starting another source call.
-            pending = run_cache.load_inflight.get(name)
+            pending = run_cache.in_flight_skill_loads.get(name)
             if pending is None:
                 pending = Future()
-                run_cache.load_inflight[name] = pending
+                run_cache.in_flight_skill_loads[name] = pending
                 owner = True
             else:
                 owner = False
@@ -369,13 +371,15 @@ class SkillRuntimeAdapter:
             result = await self._fetch_skill(name, catalog)
         except BaseException as exc:
             with run_cache.lock:
-                self._fail_inflight(run_cache.load_inflight, name, pending, exc)
+                self._fail_inflight(run_cache.in_flight_skill_loads, name, pending, exc)
             raise
 
         with run_cache.lock:
             # Publish the result and release all concurrent waiters atomically.
-            run_cache.loaded[name] = result
-            self._complete_inflight(run_cache.load_inflight, name, pending, result)
+            run_cache.skill_load_results[name] = result
+            self._complete_inflight(
+                run_cache.in_flight_skill_loads, name, pending, result
+            )
         return result
 
     async def _fetch_skill(
@@ -418,17 +422,17 @@ class SkillRuntimeAdapter:
                 # Rehydrate before checking the cache so worker restart can reuse
                 # previously validated resource results and budget usage.
                 self._rehydrate_history(run_cache, history)
-                cached = run_cache.resources.get((name, path))
+                cached = run_cache.resource_read_results.get((name, path))
                 if cached is not None:
                     return cached
                 # Resource reads require activation in this workflow execution;
                 # source access alone must not bypass the load_skill boundary.
-                loaded = run_cache.loaded.get(name)
+                loaded = run_cache.skill_load_results.get(name)
                 if loaded is None:
                     # A parallel load for this skill may still establish the
                     # activation boundary. Wait for it instead of racing the
                     # source read, then re-check state under the lock.
-                    load_pending = run_cache.load_inflight.get(name)
+                    load_pending = run_cache.in_flight_skill_loads.get(name)
                     if load_pending is None:
                         raise SkillAccessError(skill_name=name, path=path)
                 else:
@@ -440,10 +444,10 @@ class SkillRuntimeAdapter:
 
                     # Register one in-flight read under the lock; later callers wait
                     # for its result instead of starting another source read.
-                    pending = run_cache.resource_inflight.get((name, path))
+                    pending = run_cache.in_flight_resource_reads.get((name, path))
                     if pending is None:
                         pending = Future()
-                        run_cache.resource_inflight[(name, path)] = pending
+                        run_cache.in_flight_resource_reads[(name, path)] = pending
                         owner = True
                     else:
                         owner = False
@@ -463,28 +467,31 @@ class SkillRuntimeAdapter:
         except BaseException as exc:
             with run_cache.lock:
                 self._fail_inflight(
-                    run_cache.resource_inflight, (name, path), pending, exc
+                    run_cache.in_flight_resource_reads, (name, path), pending, exc
                 )
             raise
 
         with run_cache.lock:
-            cached = run_cache.resources.get((name, path))
+            cached = run_cache.resource_read_results.get((name, path))
             if cached is not None:
                 # Another waiter may have populated the cache while this call
                 # was reading; charge the byte budget only on first insertion.
                 result = cached
-            elif run_cache.resource_bytes + size > MAX_RUN_RESOURCE_BYTES:
+            elif run_cache.resource_bytes_used + size > MAX_RUN_RESOURCE_BYTES:
                 error = SkillSizeLimitError(skill_name=name, path=path)
                 self._fail_inflight(
-                    run_cache.resource_inflight, (name, path), pending, error
+                    run_cache.in_flight_resource_reads, (name, path), pending, error
                 )
                 raise error
             else:
-                run_cache.resources[(name, path)] = result
-                run_cache.resource_bytes += size
+                run_cache.resource_read_results[(name, path)] = result
+                run_cache.resource_bytes_used += size
             # Publish the result and release all concurrent waiters atomically.
             self._complete_inflight(
-                run_cache.resource_inflight, (name, path), pending, result
+                run_cache.in_flight_resource_reads,
+                (name, path),
+                pending,
+                result,
             )
         return result
 
@@ -706,12 +713,12 @@ class SkillRuntimeAdapter:
 
             if name == LOAD_SKILL_TOOL_NAME:
                 load_result = LoadSkillResult.model_validate(payload)
-                run_cache.loaded.setdefault(load_result.name, load_result)
+                run_cache.skill_load_results.setdefault(load_result.name, load_result)
             else:
                 resource_result = ReadSkillResourceResult.model_validate(payload)
                 # Ignore resource results without valid activation; read_resource
                 # will fail closed.
-                loaded = run_cache.loaded.get(resource_result.name)
+                loaded = run_cache.skill_load_results.get(resource_result.name)
                 if loaded is None:
                     return
 
@@ -730,13 +737,13 @@ class SkillRuntimeAdapter:
 
                 key = (resource_result.name, resource_result.path)
                 # Count each resource once when rebuilding the run budget.
-                if key not in run_cache.resources:
-                    if run_cache.resource_bytes + size > MAX_RUN_RESOURCE_BYTES:
+                if key not in run_cache.resource_read_results:
+                    if run_cache.resource_bytes_used + size > MAX_RUN_RESOURCE_BYTES:
                         raise SkillSizeLimitError(
                             skill_name=resource_result.name, path=resource_result.path
                         )
-                    run_cache.resources[key] = resource_result
-                    run_cache.resource_bytes += size
+                    run_cache.resource_read_results[key] = resource_result
+                    run_cache.resource_bytes_used += size
         except (TypeError, ValueError):
             # Legacy or malformed history is not a cache hit; the normal source
             # path will validate and reload it through the normal source path.
