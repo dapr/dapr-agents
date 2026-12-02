@@ -37,6 +37,7 @@ from dapr_agents.skills.errors import (
     SkillSizeLimitError,
     SkillTransientAccessError,
     SkillUnsafePathError,
+    SkillUnsupportedPlatformError,
 )
 from dapr_agents.skills.models import (
     MAX_INSTRUCTIONS_BYTES,
@@ -174,10 +175,14 @@ class _DiscoveredSkill:
 
 
 class FileSystemSkillSource:
-    """Discover Agent Skills from explicitly configured filesystem roots.
+    """Discover Agent Skills from explicitly configured POSIX filesystem roots.
 
     ``skill_paths`` must contain explicit directory paths; glob patterns are
-    unsupported. Discovery recursively visits each root up to ``max_depth``
+    unsupported. This source requires POSIX descriptor-relative filesystem
+    operations and rejects unsupported platforms rather than weakening its
+    path safety guarantees.
+
+    Discovery recursively visits each root up to ``max_depth``
     and creates a canonical, metadata-only snapshot manifest for each
     skill and carries its digest through durable catalog state; later reads
     verify the same paths and metadata-based file signatures before opening any
@@ -196,6 +201,8 @@ class FileSystemSkillSource:
         max_resource_bytes: int = MAX_RESOURCE_BYTES,
         source_id: str | None = None,
     ) -> None:
+        if os.name != "posix":
+            raise SkillUnsupportedPlatformError(os.name)
         if isinstance(skill_paths, (str, Path)):
             raise TypeError("skill_paths must be a non-empty sequence")
         if not isinstance(skill_paths, Sequence) or not skill_paths:

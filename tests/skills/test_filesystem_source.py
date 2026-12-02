@@ -30,6 +30,7 @@ from dapr_agents.skills import (
     SkillSizeLimitError,
     SkillTransientAccessError,
     SkillUnsafePathError,
+    SkillUnsupportedPlatformError,
 )
 
 
@@ -64,6 +65,18 @@ def test_source_rejects_glob_skill_paths(skill_path: str | Path) -> None:
         match="skill_paths must be explicit directories",
     ):
         FileSystemSkillSource([skill_path])
+
+
+def test_source_rejects_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(filesystem_source.os, "name", "nt")
+
+    with pytest.raises(
+        SkillUnsupportedPlatformError,
+        match="does not support platform",
+    ):
+        FileSystemSkillSource([tmp_path])
 
 
 def test_source_rejects_invalid_configuration(tmp_path: Path) -> None:

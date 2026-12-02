@@ -83,6 +83,17 @@ class SkillCatalogError(SkillError):
     category = "catalog"
 
 
+class SkillUnsupportedPlatformError(SkillError):
+    """Raised when a skill source requires unsupported platform semantics."""
+
+    category = "unsupported platform"
+
+    def __init__(self, platform: str) -> None:
+        self.platform = platform
+        super().__init__()
+        self.args = (f"Skill source does not support platform {platform!r}",)
+
+
 __all__ = [
     "SkillError",
     "SkillNotFoundError",
@@ -93,4 +104,5 @@ __all__ = [
     "SkillUnsupportedMediaTypeError",
     "SkillSizeLimitError",
     "SkillCatalogError",
+    "SkillUnsupportedPlatformError",
 ]

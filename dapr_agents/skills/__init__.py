@@ -21,6 +21,7 @@ from dapr_agents.skills.errors import (
     SkillTransientAccessError,
     SkillUnsafePathError,
     SkillUnsupportedMediaTypeError,
+    SkillUnsupportedPlatformError,
 )
 from dapr_agents.skills._sources import FileSystemSkillSource
 from dapr_agents.skills.models import (
@@ -53,4 +54,5 @@ __all__ = [
     "SkillUnsupportedMediaTypeError",
     "SkillSizeLimitError",
     "SkillCatalogError",
+    "SkillUnsupportedPlatformError",
 ]
