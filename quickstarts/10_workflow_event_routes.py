@@ -46,6 +46,7 @@ PUBSUB_NAME = "agent-pubsub"
 TOPIC = "jobs.finished"
 EVENT_NAME = "job_finished"
 WAIT_SECONDS = 60
+REPUBLISH_SECONDS = 2
 
 
 class JobRef(BaseModel):
@@ -113,15 +114,31 @@ def main() -> int:
                     status="done",
                     result="42 rows exported",
                 )
-                # Give the streaming subscription a moment to attach.
-                time.sleep(2)
-                client.publish_event(
-                    pubsub_name=PUBSUB_NAME,
-                    topic_name=TOPIC,
-                    data=message.model_dump_json(),
-                    data_content_type="application/json",
-                )
-                logger.info("Published JobFinished for %s to %s", instance_id, TOPIC)
+                # The sidecar gives no signal that the streaming subscription
+                # is attached, so a single publish can be lost. Republish until
+                # the workflow leaves RUNNING: once it has completed, the route
+                # drops later deliveries for it as terminal.
+                deadline = time.monotonic() + WAIT_SECONDS
+                state = None
+                while time.monotonic() < deadline:
+                    client.publish_event(
+                        pubsub_name=PUBSUB_NAME,
+                        topic_name=TOPIC,
+                        data=message.model_dump_json(),
+                        data_content_type="application/json",
+                    )
+                    logger.info(
+                        "Published JobFinished for %s to %s", instance_id, TOPIC
+                    )
+                    time.sleep(REPUBLISH_SECONDS)
+                    state = wf_client.get_workflow_state(
+                        instance_id, fetch_payloads=False
+                    )
+                    if (
+                        state is not None
+                        and state.runtime_status != wf.WorkflowStatus.RUNNING
+                    ):
+                        break
 
                 state = wf_client.wait_for_workflow_completion(
                     instance_id, timeout_in_seconds=WAIT_SECONDS + 30
