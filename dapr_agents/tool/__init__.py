@@ -12,5 +12,6 @@
 #
 
 from .base import AgentTool, tool
+from .headers import get_tool_call_headers, with_tool_call_headers
 
-__all__ = ["AgentTool", "tool"]
+__all__ = ["AgentTool", "tool", "get_tool_call_headers", "with_tool_call_headers"]

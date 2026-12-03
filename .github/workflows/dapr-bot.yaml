@@ -25,6 +25,7 @@ permissions: {}
 
 jobs:
   daprbot:
+    if: github.repository == 'dapr/dapr-agents'
     name: bot-processor
     runs-on: ubuntu-latest
     permissions:
