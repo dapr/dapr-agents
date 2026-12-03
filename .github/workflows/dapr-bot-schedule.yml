@@ -22,6 +22,7 @@ permissions: {}
 
 jobs:
   prune_stale:
+    if: github.repository == 'dapr/dapr-agents'
     name: Prune Stale
     runs-on: ubuntu-latest
     # actions/stale@v11 docs: actions:write for Actions Cache state;
