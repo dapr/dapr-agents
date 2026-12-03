@@ -213,7 +213,7 @@ class TestSplitMessages:
             ],
         }
 
-    def test_tool_messages_separated_by_assistant_turn_stay_separate(self) -> None:
+    def test_tool_results_coalesce_across_interleaved_system_message(self) -> None:
         messages = [
             {"role": "user", "content": "Run two steps"},
             {
@@ -227,6 +227,31 @@ class TestSplitMessages:
             {"role": "tool", "tool_call_id": "tu_1", "content": "r1"},
             {"role": "system", "content": "Interleaved system note"},
             {"role": "tool", "tool_call_id": "tu_2", "content": "r2"},
+        ]
+        system, rest = split_messages(messages)
+        assert system == "Interleaved system note"
+        assert len(rest) == 3
+        assert rest[2] == {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "tu_2", "content": "r2"},
+            ],
+        }
+
+    def test_tool_messages_separated_by_assistant_turn_stay_separate(self) -> None:
+        messages = [
+            {"role": "user", "content": "Run two steps"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "tu_1", "function": {"name": "step1", "arguments": "{}"}},
+                    {"id": "tu_2", "function": {"name": "step2", "arguments": "{}"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tu_1", "content": "r1"},
+            {"role": "tool", "tool_call_id": "tu_2", "content": "r2"},
             {
                 "role": "assistant",
                 "content": "",
@@ -237,7 +262,7 @@ class TestSplitMessages:
             {"role": "tool", "tool_call_id": "tu_3", "content": "r3"},
         ]
         system, rest = split_messages(messages)
-        assert system == "Interleaved system note"
+        assert system is None
         assert len(rest) == 5
         assert [b["tool_use_id"] for b in rest[2]["content"]] == ["tu_1", "tu_2"]
         assert [b["tool_use_id"] for b in rest[4]["content"]] == ["tu_3"]
