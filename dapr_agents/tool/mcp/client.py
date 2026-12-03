@@ -12,7 +12,17 @@
 #
 
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Dict, List, Optional, Set, Any, Tuple, Type, AsyncIterator
+from typing import (
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Any,
+    Tuple,
+    Type,
+    AsyncIterator,
+)
 from types import TracebackType
 import asyncio
 import logging
@@ -27,11 +37,15 @@ from mcp.types import Tool as MCPTool, Prompt
 
 from dapr_agents.tool import AgentTool
 from dapr_agents.types import ToolError
+from dapr_agents.tool.headers import get_tool_call_headers, merge_headers
 from dapr_agents.tool.mcp.transport import start_transport_session
 from opentelemetry import trace
 
 
 logger = logging.getLogger(__name__)
+
+# Transports whose session talks HTTP, so a tool call's headers can be sent.
+_HTTP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 
 
 def _is_benign_teardown(exc: BaseException) -> bool:
@@ -162,7 +176,7 @@ class MCPClient(BaseModel):
 
     @asynccontextmanager
     async def create_ephemeral_session(
-        self, server_name: str
+        self, server_name: str, headers: Optional[Mapping[str, str]] = None
     ) -> AsyncIterator[ClientSession]:
         """
         Context manager: yield a fresh, initialized session for a single tool call.
@@ -170,6 +184,12 @@ class MCPClient(BaseModel):
 
         Args:
             server_name: The server to create a session for.
+            headers: Extra HTTP headers for this session, added to the
+                server's configured ones and overriding any of the same name.
+                The SSE and streamable HTTP transports build their HTTP
+                client with them as default headers, so every request the
+                session sends carries them, including those its background
+                tasks send. Other transports ignore them.
 
         Yields:
             A short-lived, initialized MCP session.
@@ -181,6 +201,11 @@ class MCPClient(BaseModel):
         stack = AsyncExitStack()
         transport = config["transport"]
         params = config["params"]
+        if headers and transport in _HTTP_TRANSPORTS:
+            params = {
+                **params,
+                "headers": merge_headers(params.get("headers"), headers),
+            }
         try:
             session = await start_transport_session(transport, params, stack)
             await session.initialize()
@@ -585,9 +610,11 @@ class MCPClient(BaseModel):
                         tool_args = kwargs["kwargs"]
 
                     try:
+                        call_headers = client._tool_call_headers(server_name)
                         if (
                             client.persistent_connections
                             and server_name in client._sessions
+                            and not call_headers
                         ):
                             session = client._sessions[server_name]
                             result: CallToolResult = await session.call_tool(
@@ -597,8 +624,11 @@ class MCPClient(BaseModel):
                                 f"Used persistent session for tool '{tool_name}'"
                             )
                         else:
+                            # A persistent session's HTTP client was built
+                            # before this call and cannot carry its headers,
+                            # so a call with headers gets a session of its own.
                             async with client.create_ephemeral_session(
-                                server_name
+                                server_name, headers=call_headers
                             ) as session:
                                 result: CallToolResult = await session.call_tool(
                                     tool_name, tool_args
@@ -651,6 +681,24 @@ class MCPClient(BaseModel):
             func=tool_func,
             args_model=args_model,
         )
+
+    def _tool_call_headers(self, server_name: str) -> Dict[str, str]:
+        """
+        Return the current tool call's headers to send to ``server_name``.
+
+        See ``dapr_agents.tool.headers``. Empty when the server's transport is
+        not HTTP-based, since only those can send them.
+
+        Args:
+            server_name: The server the tool call goes to.
+
+        Returns:
+            The headers, possibly empty.
+        """
+        config = self._server_configs.get(server_name)
+        if config is None or config["transport"] not in _HTTP_TRANSPORTS:
+            return {}
+        return get_tool_call_headers()
 
     def _process_tool_result(self, result: CallToolResult) -> CallToolResult:
         """
