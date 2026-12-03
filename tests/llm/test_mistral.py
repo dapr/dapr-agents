@@ -115,7 +115,7 @@ def test_mistral_generate_without_usage(mock_mistral_class):
 
 
 def test_mistral_from_prompty():
-    """Test initializing MistralChatClient from a Prompty template."""
+    """Test initializing MistralChatClient from a Prompty template with MISTRAL_MODEL set."""
     prompty_content = """---
 name: Mistral Test
 model:
@@ -132,7 +132,8 @@ model:
 system:
 You are a helpful assistant.
 """
-    client = MistralChatClient.from_prompty(prompty_content)
+    with patch.dict(os.environ, {"MISTRAL_MODEL": "other-model"}, clear=False):
+        client = MistralChatClient.from_prompty(prompty_content)
 
     assert client.model == "mistral-small"
     assert client.api_key == "dummy_key"
