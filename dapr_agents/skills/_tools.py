@@ -13,16 +13,38 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from dapr_agents.skills._constants import (
     LOAD_SKILL_TOOL_NAME,
     READ_SKILL_RESOURCE_TOOL_NAME,
+    SKILL_TOOL_NAMES,
 )
 from dapr_agents.skills.errors import SkillAccessError
 from dapr_agents.tool.base import AgentTool
+
+
+def _normalize_tool_name(name: str) -> str:
+    """Normalize a name the same way ``AgentToolExecutor`` does."""
+    return name.lower().replace(" ", "").replace("_", "")
+
+
+def _validate_skill_tool_conflicts(tools: Sequence[Any]) -> None:
+    """Reject user tools that normalize to reserved skill tool names."""
+    reserved_names = {_normalize_tool_name(name) for name in SKILL_TOOL_NAMES}
+    for tool in tools:
+        tool_name = getattr(tool, "name", None)
+        if not isinstance(tool_name, str):
+            tool_name = getattr(tool, "__name__", None)
+        if (
+            isinstance(tool_name, str)
+            and _normalize_tool_name(tool_name) in reserved_names
+        ):
+            raise ValueError(
+                f"Tool '{tool_name}' conflicts with reserved skill tool names."
+            )
 
 
 class LoadSkillArguments(BaseModel):

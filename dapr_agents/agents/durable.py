@@ -156,7 +156,10 @@ from dapr_agents.hooks import (
 from dapr_agents.tool.mcp.dapr_workflow_client import mcp_tool_def_to_workflow_tool
 from dapr_agents.skills import Skill, SkillSource
 from dapr_agents.skills._durable import DurableSkillRuntime
-from dapr_agents.skills._tools import build_skill_tools
+from dapr_agents.skills._tools import (
+    _validate_skill_tool_conflicts,
+    build_skill_tools,
+)
 
 logger = get_context_aware_logger(__name__)
 
@@ -435,6 +438,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             item for item in list(tools or []) if not isinstance(item, DurableAgent)
         ]
         if configured_skills:
+            # Validate before AgentBase registers tools so conflicts fail clearly
+            # instead of depending on executor registration order.
+            _validate_skill_tool_conflicts(tools)
             tools.extend(build_skill_tools())
 
         super().__init__(
@@ -2516,6 +2522,25 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
     # ------------------------------------------------------------------
     # Activities
     # ------------------------------------------------------------------
+    @staticmethod
+    def _skill_activity_instance_id(
+        ctx: wf.WorkflowActivityContext, payload: Optional[Dict[str, Any]]
+    ) -> str:
+        """Resolve the durable identity required by skill-state activities."""
+        payload_id = (payload or {}).get("instance_id")
+        if isinstance(payload_id, str) and payload_id.strip():
+            return payload_id
+
+        workflow_id = getattr(ctx, "workflow_id", None)
+        if isinstance(workflow_id, str) and workflow_id.strip():
+            return workflow_id
+
+        # Never use a shared fallback: all skill-state keys must be scoped to one
+        # workflow instance.
+        raise ValueError(
+            "Skill activity requires a non-empty instance_id or workflow_id."
+        )
+
     def discover_skill_catalog(
         self,
         ctx: wf.WorkflowActivityContext,
@@ -2529,10 +2554,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         """
         if self._skill_runtime is None:
             return []
-        instance_id = (payload or {}).get("instance_id")
-        if not isinstance(instance_id, str) or not instance_id:
-            workflow_id = getattr(ctx, "workflow_id", None)
-            instance_id = workflow_id if isinstance(workflow_id, str) else "catalog"
+        instance_id = self._skill_activity_instance_id(ctx, payload)
         return self._run_asyncio_task(self._skill_runtime.discover_catalog(instance_id))
 
     def record_initial_entry(
@@ -3385,7 +3407,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         if self._skill_runtime is not None and self._skill_runtime.is_skill_tool(
             fn_name
         ):
-            instance_id = str(payload.get("instance_id", ""))
+            instance_id = self._skill_activity_instance_id(ctx, payload)
             try:
                 turn = int(payload.get("turn", 0))
                 order = int(payload.get("order", 0))

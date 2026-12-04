@@ -190,9 +190,15 @@ class SkillRuntimeAdapter:
         # Materialize direct Skill metadata immediately. Defer all SkillSource I/O
         # until run-start discovery.
         self._direct_catalog: list[_SkillCatalogEntry] = []
+        direct_names: set[str] = set()
         for value in skills:
             source: SkillSource
             if isinstance(value, Skill):
+                if value.name in direct_names:
+                    # Direct skills are wrapped independently; duplicate names create
+                    # ambiguous source IDs. Reject them before the first activity.
+                    raise ValueError(f"Duplicate direct skill name: {value.name}")
+                direct_names.add(value.name)
                 source = _DirectSkillSource(value)
                 self._direct_catalog.append(
                     _SkillCatalogEntry(_skill_metadata(value), source.source_id)

@@ -384,6 +384,7 @@ async def test_catalog_order_is_canonical_across_source_and_metadata_order(
 
 @pytest.mark.asyncio
 async def test_mixed_catalog_duplicate_names_fail_closed(skill: Skill) -> None:
+    """A source that duplicates direct metadata still fails catalog discovery closed."""
     with pytest.raises(SkillCatalogError):
         await SkillRuntimeAdapter([skill, InMemorySource(skill)]).discover_catalog()
 
@@ -464,12 +465,19 @@ async def test_direct_skill_copy_isolated_from_caller_mutations(skill: Skill) ->
     assert resource.content == "# Checklist"
 
 
-@pytest.mark.asyncio
-async def test_duplicate_skill_names_fail_closed(skill: Skill) -> None:
-    duplicate = skill.model_copy(update={"description": "different"})
+@pytest.mark.parametrize("duplicate_kind", ["same-object", "copy"])
+def test_duplicate_direct_skill_names_fail_during_runtime_construction(
+    skill: Skill, duplicate_kind: str
+) -> None:
+    """Direct skill configuration errors should surface before activities run."""
+    duplicate = (
+        skill
+        if duplicate_kind == "same-object"
+        else skill.model_copy(update={"description": "different"})
+    )
 
-    with pytest.raises(SkillCatalogError):
-        await SkillRuntimeAdapter([skill, duplicate]).discover_catalog()
+    with pytest.raises(ValueError, match="Duplicate direct skill name"):
+        SkillRuntimeAdapter([skill, duplicate])
 
 
 @pytest.mark.asyncio

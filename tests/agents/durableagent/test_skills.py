@@ -36,6 +36,7 @@ from dapr_agents.skills import (
 from dapr_agents.skills._durable import SkillStateStore
 from dapr_agents.storage.daprstores.stateservice import StateStoreError
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
+from dapr_agents.tool.base import AgentTool
 from dapr_agents.types import AssistantMessage, LLMChatCandidate, LLMChatResponse
 from tests.agents.durableagent.test_durable_agent import MockDaprClient
 from tests.fake_state_store import FakeEtagStateStore
@@ -114,6 +115,7 @@ def make_agent(
     mock_llm: Mock,
     skills: Sequence[object],
     store: StateStoreService | None = None,
+    tools: Sequence[object] | None = None,
 ) -> DurableAgent:
     return DurableAgent(
         name="SkillsAgent",
@@ -122,6 +124,7 @@ def make_agent(
         system_prompt="Base system instruction.",
         llm=mock_llm,
         skills=skills,
+        tools=tools,
         pubsub=AgentPubSubConfig(pubsub_name="testpubsub", agent_topic="SkillsAgent"),
         state=AgentStateConfig(
             store=store or StateStoreService(store_name="teststatestore")
@@ -188,6 +191,67 @@ def test_constructor_requires_state_store_for_skills(
 ) -> None:
     with pytest.raises(ValueError, match="configured state store"):
         DurableAgent(name="SkillsAgent", llm=mock_llm, skills=[skill])
+
+
+@pytest.mark.parametrize("tool_name", ["load_skill", "loadskill"])
+def test_constructor_rejects_skill_tool_name_conflicts(
+    mock_llm: Mock, skill: Skill, tool_name: str
+) -> None:
+    """User tools cannot shadow reserved skill tools after name normalization."""
+    conflicting_tool = AgentTool(
+        name=tool_name,
+        description="Conflicts with the reserved load skill tool.",
+        func=lambda: None,
+    )
+
+    with pytest.raises(ValueError, match="conflicts with reserved skill tool"):
+        make_agent(mock_llm, [skill], tools=[conflicting_tool])
+
+
+def test_constructor_rejects_duplicate_direct_skills(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Duplicate direct skills fail while constructing the agent."""
+    with pytest.raises(ValueError, match="Duplicate direct skill name"):
+        make_agent(mock_llm, [skill, skill])
+
+
+def test_skill_activities_require_a_non_empty_instance_id(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Skill activities reject missing identity instead of sharing state across runs."""
+    agent = make_agent(mock_llm, [skill])
+    context = Mock(spec=WorkflowActivityContext)
+    context.workflow_id = None
+
+    with pytest.raises(ValueError, match="instance_id"):
+        agent.discover_skill_catalog(context, {})
+
+
+def test_skill_activities_fall_back_to_workflow_id(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Activity payloads may omit the ID when the workflow context supplies it."""
+    agent = make_agent(mock_llm, [skill])
+    context = Mock(spec=WorkflowActivityContext)
+    context.workflow_id = "workflow-run-1"
+
+    catalog = agent.discover_skill_catalog(context, {})
+
+    assert catalog[0]["name"] == skill.name
+
+
+def test_run_tool_requires_a_non_empty_instance_id(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Tool activities must reject empty IDs before touching durable skill state."""
+    agent = make_agent(mock_llm, [skill])
+    context = Mock(spec=WorkflowActivityContext)
+    context.workflow_id = None
+    payload = {"tool_call": _tool_call("load_skill", {"name": skill.name}, "call-1")}
+
+    with pytest.raises(ValueError, match="instance_id"):
+        agent.run_tool(context, payload)
 
 
 def test_skill_operation_key_is_deterministic(mock_llm: Mock, skill: Skill) -> None:
