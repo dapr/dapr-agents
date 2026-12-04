@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from dapr_agents.skills import (
+    MAX_DESCRIPTION_BYTES,
     MAX_INSTRUCTIONS_BYTES,
     MAX_RESOURCE_BYTES,
     Skill,
@@ -58,6 +59,34 @@ def test_skill_metadata_requires_string_values(value: object) -> None:
             description="description",
             metadata={"owner": value},
         )
+
+
+@pytest.mark.parametrize(
+    "description",
+    ["line one\nline two", "line\twith tab", "bad\x00", "line\u2028separator"],
+)
+def test_skill_metadata_rejects_multiline_and_control_descriptions(
+    description: str,
+) -> None:
+    """Catalog descriptions cannot escape their single-line data boundary."""
+    with pytest.raises(ValidationError):
+        SkillMetadata(name="skill", description=description)
+
+
+def test_skill_metadata_rejects_description_over_utf8_byte_limit() -> None:
+    """Description limits count UTF-8 bytes rather than Python characters."""
+    description = ("é" * (MAX_DESCRIPTION_BYTES // 2)) + "a"
+
+    with pytest.raises(ValidationError):
+        SkillMetadata(name="skill", description=description)
+
+
+def test_skill_metadata_accepts_description_at_utf8_byte_limit() -> None:
+    description = "é" * (MAX_DESCRIPTION_BYTES // 2)
+
+    metadata = SkillMetadata(name="skill", description=description)
+
+    assert len(metadata.description.encode("utf-8")) == MAX_DESCRIPTION_BYTES
 
 
 def test_skill_accepts_empty_instructions_and_valid_inline_resource() -> None:

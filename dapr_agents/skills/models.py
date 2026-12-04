@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from pydantic import (
@@ -27,6 +28,7 @@ from pydantic import (
 )
 
 # Default skill content limits in UTF-8 bytes.
+MAX_DESCRIPTION_BYTES = 1024
 MAX_INSTRUCTIONS_BYTES = 64 * 1024
 MAX_RESOURCE_BYTES = 1024 * 1024
 MAX_RUN_RESOURCE_BYTES = 4 * 1024 * 1024
@@ -69,8 +71,9 @@ class SkillMetadata(BaseModel):
     )
     description: StrictStr = Field(
         description=(
-            "Required description of what the skill does and when to use it; "
-            "must contain at least one non-whitespace character."
+            "Required single-line description of what the skill does and when to "
+            "use it; must contain at least one non-whitespace character and fit "
+            "within the 1024-byte UTF-8 limit."
         )
     )
     license: StrictStr | None = Field(
@@ -116,6 +119,13 @@ class SkillMetadata(BaseModel):
             raise ValueError(
                 "description must contain at least one non-whitespace character"
             )
+        if any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in value):
+            raise ValueError(
+                "description must be a single line without control characters "
+                "or line separators"
+            )
+        if _content_size(value) > MAX_DESCRIPTION_BYTES:
+            raise ValueError("description exceeds the maximum UTF-8 byte size")
         return value
 
 
@@ -188,6 +198,7 @@ class Skill(SkillMetadata):
 
 
 __all__ = [
+    "MAX_DESCRIPTION_BYTES",
     "MAX_INSTRUCTIONS_BYTES",
     "MAX_RESOURCE_BYTES",
     "MAX_RUN_RESOURCE_BYTES",

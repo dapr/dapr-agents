@@ -546,6 +546,22 @@ def test_skill_prompt_section_is_separate_and_guarded(
     assert base_prompt == "Base system instruction."
 
 
+def test_skill_prompt_section_quotes_catalog_descriptions(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Catalog descriptions render as quoted data inside explicit delimiters."""
+    quoted = skill.model_copy(update={"description": 'Use "quoted" guidance.'})
+    agent = make_agent(mock_llm, [quoted])
+
+    assert agent._skill_runtime is not None
+    catalog = agent._run_asyncio_task(agent._skill_runtime.discover_catalog("run-1"))
+    section = agent._skill_runtime.prompt_section(catalog)
+
+    assert "<available-skills>" in section
+    assert "</available-skills>" in section
+    assert json.dumps(quoted.description, ensure_ascii=False) in section
+
+
 def test_skill_prompt_section_uses_canonical_catalog_order(
     mock_llm: Mock, skill: Skill
 ) -> None:

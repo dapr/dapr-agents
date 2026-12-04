@@ -336,9 +336,24 @@ class DurableSkillRuntime:
         return hashlib.sha256(encoded).hexdigest()
 
     def prompt_section(self, catalog: Sequence[Mapping[str, Any]]) -> str:
-        """Render the model-facing, non-authoritative skill catalog section."""
-        lines = [_SKILL_CATALOG_HEADER, _SKILL_CATALOG_GUARDRAIL, ""]
-        lines.extend(f"- {entry['name']}: {entry['description']}" for entry in catalog)
+        """Render the model-facing, non-authoritative skill catalog section.
+
+        JSON-quoting escapes quotes, backslashes, and control characters; the
+        guardrail keeps entries supplemental and non-authoritative. Together,
+        they provide defense in depth for prompt-injection resistance.
+        """
+        lines = [
+            _SKILL_CATALOG_HEADER,
+            _SKILL_CATALOG_GUARDRAIL,
+            "",
+            "<available-skills>",
+        ]
+        # Keep Unicode readable while JSON-escaping description values.
+        lines.extend(
+            f"- {entry['name']}: {json.dumps(entry['description'], ensure_ascii=False)}"
+            for entry in catalog
+        )
+        lines.append("</available-skills>")
         return "\n".join(lines)
 
     async def execute_tool(

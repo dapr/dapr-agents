@@ -23,6 +23,7 @@ from dapr_agents.skills.errors import (
     SkillUnsupportedMediaTypeError,
 )
 from dapr_agents.skills.models import (
+    MAX_DESCRIPTION_BYTES,
     MAX_INSTRUCTIONS_BYTES,
     MAX_RESOURCE_BYTES,
     MAX_RUN_RESOURCE_BYTES,
@@ -33,6 +34,7 @@ from dapr_agents.skills.models import (
 from dapr_agents.skills.source import SkillSource
 
 __all__ = [
+    "MAX_DESCRIPTION_BYTES",
     "MAX_INSTRUCTIONS_BYTES",
     "MAX_RESOURCE_BYTES",
     "MAX_RUN_RESOURCE_BYTES",
