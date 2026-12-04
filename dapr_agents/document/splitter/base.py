@@ -92,7 +92,13 @@ class SplitterBase(BaseModel, ABC):
         """
         return self.chunk_size_function(text)
 
-    def _merge_splits(self, splits: List[str], max_size: int) -> List[str]:
+    def _merge_splits(
+        self,
+        splits: List[str],
+        max_size: int,
+        *,
+        part_ranges: Optional[list[tuple[int, int]]] = None,
+    ) -> List[str]:
         """
         Merge splits into chunks while ensuring size constraints and meaningful overlaps.
 
@@ -102,6 +108,7 @@ class SplitterBase(BaseModel, ABC):
         Args:
             splits (List[str]): The text segments to be merged.
             max_size (int): Maximum allowed size for each chunk.
+            part_ranges: Optional half-open segment ranges for the resulting chunks.
 
         Returns:
             List[str]: The resulting merged chunks.
@@ -113,7 +120,7 @@ class SplitterBase(BaseModel, ABC):
         current_chunk = []  # Collect splits for the current chunk
         current_size = 0  # Track the size of the current chunk
 
-        for split in splits:
+        for index, split in enumerate(splits):
             split_size = self._get_chunk_size(split)
 
             # If adding the current split exceeds max_size, finalize the current
@@ -124,6 +131,8 @@ class SplitterBase(BaseModel, ABC):
                 # Finalize the current chunk
                 full_chunk = "".join(current_chunk)
                 chunks.append(full_chunk)
+                if part_ranges is not None:
+                    part_ranges.append((index - len(current_chunk), index))
 
                 # Logging information for overlap and chunk size
                 logger.debug(
@@ -156,6 +165,8 @@ class SplitterBase(BaseModel, ABC):
         # Finalize the last chunk
         if current_chunk:
             chunks.append("".join(current_chunk))
+            if part_ranges is not None:
+                part_ranges.append((len(splits) - len(current_chunk), len(splits)))
             logger.debug(f"Chunk {len(chunks)} finalized. Size: {current_size}.")
 
         return chunks
@@ -204,7 +215,10 @@ class SplitterBase(BaseModel, ABC):
 
     def _regex_split(self, text: str) -> List[str]:
         """
-        Split text using the fallback regex, retaining separators.
+        Split text using the fallback regex, retaining separators and unmatched text.
+
+        Matches and unmatched spans are kept intact, even if a segment exceeds
+        chunk_size. This fallback does not hard-split oversized segments.
 
         Args:
             text (str): The input text to split.
@@ -212,8 +226,14 @@ class SplitterBase(BaseModel, ABC):
         Returns:
             List[str]: List of text segments split using regex.
         """
-        matches = re.findall(self.fallback_regex, text)
-        return [match for match in matches if match.strip()]
+        splits: List[str] = []
+        start = 0
+        for match in re.finditer(self.fallback_regex, text):
+            # Include gaps between matches so the regex cannot discard content.
+            splits.append(text[start : match.end()])
+            start = match.end()
+        splits.append(text[start:])
+        return [split for split in splits if split.strip()]
 
     def _split_adaptively(self, text: str) -> List[str]:
         """
@@ -245,13 +265,15 @@ class SplitterBase(BaseModel, ABC):
         Each emitted chunk includes the following metadata:
         - `chunk_number` (int): 1-based index of the chunk.
         - `total_chunks` (int): Total number of chunks produced from the document.
-        - `start_index` (Optional[int]): 0-based character start offset in the source document
-          such that `doc.text[start_index:end_index] == chunk.text`, or `None` if the chunk
-          is not an exact literal substring of `doc.text` (e.g. when whitespace is normalized
-          or dropped during splitting).
-        - `end_index` (Optional[int]): 0-based character end offset in the source document,
-          or `None` if the chunk is not an exact substring.
+        - `start_index` (Optional[int]): 0-based character start offset in the source document.
+          The offset can be `None` when splitting normalizes or drops whitespace and the
+          resulting chunk does not match its original span.
+        - `end_index` (Optional[int]): Exclusive character end offset in the source document,
+          or `None` when the chunk has no exact source span.
         - `chunk_length` (int): Length of the chunk according to `chunk_size_function`.
+
+        When both offsets are present, `doc.text[start_index:end_index]`
+        equals the returned chunk's text.
 
         Args:
             documents (List[Document]): List of documents to be split.
@@ -261,20 +283,9 @@ class SplitterBase(BaseModel, ABC):
         """
         chunked_documents = []
         for doc in documents:
-            text_chunks = self.split(doc.text)
+            text_chunks = self._split_document_chunks(doc.text)
 
-            cursor = 0
-            for chunk_num, chunk in enumerate(text_chunks):
-                chunk_len = len(chunk)
-                start_index = doc.text.find(chunk, cursor)
-
-                if start_index != -1:
-                    end_index = start_index + chunk_len
-                    cursor = start_index + 1
-                else:
-                    start_index = None
-                    end_index = None
-
+            for chunk_num, (chunk, start_index, end_index) in enumerate(text_chunks):
                 metadata = doc.metadata.copy() if doc.metadata else {}
                 metadata.update(
                     {
@@ -288,3 +299,24 @@ class SplitterBase(BaseModel, ABC):
                 chunked_documents.append(Document(metadata=metadata, text=chunk))
 
         return chunked_documents
+
+    def _split_document_chunks(
+        self, text: str
+    ) -> list[tuple[str, Optional[int], Optional[int]]]:
+        """Resolve offsets for subclasses that provide only the public split method."""
+        return self._find_chunk_offsets(text, self.split(text))
+
+    @staticmethod
+    def _find_chunk_offsets(
+        text: str, chunks: list[str]
+    ) -> list[tuple[str, Optional[int], Optional[int]]]:
+        result = []
+        cursor = 0
+        for chunk in chunks:
+            start = text.find(chunk, cursor)
+            if start == -1:
+                result.append((chunk, None, None))
+                continue
+            result.append((chunk, start, start + len(chunk)))
+            cursor = start + 1
+        return result
