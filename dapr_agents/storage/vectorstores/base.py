@@ -72,12 +72,18 @@ class VectorStoreBase(BaseModel, ABC):
         pass
 
     @abstractmethod
-    def get(self, ids: Optional[List[str]] = None) -> List[Dict]:
+    def get(
+        self,
+        ids: Optional[List[str]] = None,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict]:
         """
-        Retrieves items from vector store by IDs. If no IDs are provided, retrieves all items.
+        Retrieves items from vector store by IDs and optional metadata filters.
+        If neither IDs nor filters are provided, retrieves all items.
 
         Args:
-            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves all items.
+            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves matching items regardless of ID.
+            metadata_filter (Optional[Dict[str, Any]]): Optional key-value metadata filter to restrict retrieved items.
 
         Returns:
             List[Dict]: A list of dictionaries containing the metadata and documents of the retrieved items.

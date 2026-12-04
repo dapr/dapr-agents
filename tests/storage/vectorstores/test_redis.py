@@ -11,15 +11,17 @@
 # limitations under the License.
 #
 
+import json
 import pytest
 import uuid
+
+from dapr_agents.storage.vectorstores.redis import RedisVectorStore
 
 try:
     import redisvl  # noqa: F401
     from redis import Redis
     from redis.exceptions import ConnectionError as RedisConnectionError
     from dapr_agents.document.embedder.sentence import SentenceTransformerEmbedder
-    from dapr_agents.storage.vectorstores.redis import RedisVectorStore
 
     REDIS_AVAILABLE = True
 except ImportError:
@@ -27,9 +29,8 @@ except ImportError:
     Redis = None  # type: ignore
     RedisConnectionError = ConnectionError  # Fallback to built-in ConnectionError
     SentenceTransformerEmbedder = None  # type: ignore
-    RedisVectorStore = None  # type: ignore
 
-pytestmark = pytest.mark.skipif(
+requires_redis = pytest.mark.skipif(
     not REDIS_AVAILABLE,
     reason="redisvl or sentence-transformers not installed - optional dependencies",
 )
@@ -50,6 +51,7 @@ def redis_available():
         pytest.skip(f"Redis not available: {e}")
 
 
+@requires_redis
 class TestRedisVectorStore:
     """Test cases for RedisVectorStore."""
 
@@ -223,3 +225,93 @@ class TestRedisVectorStore:
 
         fetched_after_delete = vector_store.get([doc1_id])
         assert not fetched_after_delete, "Expected no documents after deletion"
+
+
+class TestRedisVectorStoreGet:
+    """Stubbed unit tests for RedisVectorStore.get() metadata filtering."""
+
+    @staticmethod
+    def _make_store(search_index):
+        store = object.__new__(RedisVectorStore)
+        object.__setattr__(store, "search_index", search_index)
+        return store
+
+    def test_get_filters_scanned_documents_by_metadata(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        class StubFilterQuery:
+            def __init__(self, return_fields, num_results):
+                self.return_fields = return_fields
+                self.num_results = num_results
+
+        class StubSearchIndex:
+            def query(self, _query):
+                return [
+                    {
+                        "doc_id": "1",
+                        "document": "wf1",
+                        "metadata": json.dumps(
+                            {"workflow_instance_id": "wf-1", "round": 1}
+                        ),
+                    },
+                    {
+                        "doc_id": "2",
+                        "document": "wf2",
+                        "metadata": json.dumps(
+                            {"workflow_instance_id": "wf-2", "round": 1}
+                        ),
+                    },
+                    {
+                        "doc_id": "3",
+                        "document": "bad-json",
+                        "metadata": "{not-json",
+                    },
+                ]
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", StubFilterQuery)
+        store = self._make_store(StubSearchIndex())
+
+        filtered = store.get(metadata_filter={"workflow_instance_id": "wf-1"})
+        assert filtered == [
+            {
+                "id": "1",
+                "document": "wf1",
+                "metadata": {"workflow_instance_id": "wf-1", "round": 1},
+            }
+        ]
+        assert len(store.get()) == 3
+
+    def test_get_by_ids_also_applies_metadata_filter(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", object)
+
+        records = {
+            "1": {
+                "doc_id": "1",
+                "document": "wf1",
+                "metadata": json.dumps({"workflow_instance_id": "wf-1"}),
+            },
+            "2": {
+                "doc_id": "2",
+                "document": "wf2",
+                "metadata": json.dumps({"workflow_instance_id": "wf-2"}),
+            },
+        }
+
+        class StubSearchIndex:
+            def fetch(self, doc_id):
+                return records.get(doc_id)
+
+        store = self._make_store(StubSearchIndex())
+        result = store.get(
+            ids=["1", "2", "missing"],
+            metadata_filter={"workflow_instance_id": "wf-2"},
+        )
+        assert result == [
+            {
+                "id": "2",
+                "document": "wf2",
+                "metadata": {"workflow_instance_id": "wf-2"},
+            }
+        ]

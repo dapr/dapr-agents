@@ -144,3 +144,44 @@ class TestChromaVectorStoreGet:
             {"id": "1", "metadata": {"a": 1}, "document": None},
             {"id": "2", "metadata": {"a": 2}, "document": None},
         ]
+
+    def test_get_forwards_metadata_filter_only_when_provided(self):
+        class StubCollection:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, **kwargs):
+                self.calls.append(kwargs)
+                return {
+                    "ids": ["1"],
+                    "metadatas": [{"workflow_instance_id": "wf-1"}],
+                    "documents": ["doc1"],
+                }
+
+        collection = StubCollection()
+        store = self._make_store(collection)
+
+        store.get()
+        store.get(metadata_filter={"workflow_instance_id": "wf-1"})
+        result = store.get(
+            ids=["1", "2"], metadata_filter={"workflow_instance_id": "wf-1"}
+        )
+
+        assert "where" not in collection.calls[0]
+        assert "ids" not in collection.calls[0]
+        assert collection.calls[1] == {
+            "include": ["documents", "metadatas"],
+            "where": {"workflow_instance_id": "wf-1"},
+        }
+        assert collection.calls[2] == {
+            "include": ["documents", "metadatas"],
+            "ids": ["1", "2"],
+            "where": {"workflow_instance_id": "wf-1"},
+        }
+        assert result == [
+            {
+                "id": "1",
+                "metadata": {"workflow_instance_id": "wf-1"},
+                "document": "doc1",
+            }
+        ]
