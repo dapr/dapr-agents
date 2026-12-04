@@ -799,9 +799,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                         "source": source,
                         "turn": turn,
                     }
-                    # Preserve an empty discovered catalog; ``None`` denotes
-                    # the legacy workflow path where skill discovery did not run.
-                    if skill_catalog is not None:
+                    # Omit the catalog when discovery found no skills or did not run.
+                    if skill_catalog:
                         llm_input["skill_catalog"] = skill_catalog
                     assistant_response: Dict[str, Any] = yield ctx.call_activity(
                         self._activity_name(self.call_llm),

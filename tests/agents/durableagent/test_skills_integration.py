@@ -631,6 +631,32 @@ def test_agent_workflow_patches_skill_discovery_activity(patched: bool) -> None:
     ctx.is_patched.assert_called_once_with("dapr-agents-skills-v1")
 
 
+def test_empty_catalog_is_omitted_from_llm_activity_input() -> None:
+    agent = _agent()
+    ctx = MagicMock()
+    ctx.instance_id = "workflow-1"
+    ctx.is_patched.return_value = True
+    ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00+00:00"
+    ctx.call_activity.side_effect = lambda *args, **kwargs: MagicMock()
+    ctx.call_child_workflow.return_value = MagicMock()
+
+    workflow = agent.agent_workflow(ctx, {"task": "use skills"})
+    next(workflow)
+    workflow.send(None)
+    workflow.send([])
+
+    call_llm_name = agent._activity_name(agent.call_llm)
+    call_llm_calls = [
+        call
+        for call in ctx.call_activity.call_args_list
+        if call.args[0] == call_llm_name
+    ]
+
+    assert len(call_llm_calls) == 1
+    assert "skill_catalog" not in call_llm_calls[0].kwargs["input"]
+    workflow.close()
+
+
 def test_call_llm_without_catalog_filters_skill_tools() -> None:
     agent = _agent()
     agent.llm.generate = Mock(
