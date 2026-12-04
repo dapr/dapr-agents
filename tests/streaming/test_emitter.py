@@ -290,7 +290,9 @@ class TestAssistantMessageAccumulator:
             "output_tokens": 15,
         }
 
-    def test_metadata_merged_usage_preserves_valid_on_subsequent_invalid_value(self) -> None:
+    def test_metadata_merged_usage_preserves_valid_on_subsequent_invalid_value(
+        self,
+    ) -> None:
         acc = AssistantMessageAccumulator()
         acc.ingest(
             LLMChatResponseChunk(
