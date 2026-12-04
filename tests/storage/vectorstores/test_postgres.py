@@ -144,3 +144,48 @@ class TestUpdateFalsyValues:
         query = pg_modules.execute.call_args[0][0]
         assert "document = %s" not in query
         assert "metadata = %s" in query
+
+
+class TestGetMetadataFilter:
+    def test_get_without_ids_or_filter_executes_unfiltered(self, store, pg_modules):
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [("id",), ("document",), ("metadata",)]
+        pg_modules.fetchall.return_value = [("1", "doc1", {"wf": "a"})]
+
+        rows = store.get()
+
+        assert rows == [{"id": "1", "document": "doc1", "metadata": {"wf": "a"}}]
+        assert len(pg_modules.execute.call_args[0]) == 1
+        assert "WHERE" not in pg_modules.execute.call_args[0][0]
+
+    def test_get_with_metadata_filter_only(self, store, pg_modules):
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [("id",), ("document",), ("metadata",)]
+        pg_modules.fetchall.return_value = []
+
+        store.get(metadata_filter={"workflow_instance_id": "wf-1", "round": 2})
+
+        query, params = pg_modules.execute.call_args[0]
+        assert "WHERE metadata ->> %s = %s AND metadata ->> %s = %s" in query
+        assert params == ("workflow_instance_id", "wf-1", "round", "2")
+
+    def test_get_combines_ids_and_metadata_filter(self, store, pg_modules):
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [
+            ("id",),
+            ("document",),
+            ("metadata",),
+            ("embedding",),
+        ]
+        pg_modules.fetchall.return_value = []
+
+        store.get(
+            ids=["1", "2"],
+            with_embedding=True,
+            metadata_filter={"active": True},
+        )
+
+        query, params = pg_modules.execute.call_args[0]
+        assert "SELECT id, document, metadata, embedding" in query
+        assert "WHERE id = ANY(%s) AND metadata ->> %s = %s" in query
+        assert params == (["1", "2"], "active", "True")

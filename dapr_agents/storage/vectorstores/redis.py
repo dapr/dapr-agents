@@ -258,20 +258,52 @@ class RedisVectorStore(VectorStoreBase):
             if client is not None:
                 client.close()
 
-    def get(self, ids: Optional[List[str]] = None) -> List[Dict]:
+    @staticmethod
+    def _decode_redis_doc(doc: Dict[str, Any], fallback_id: str = "") -> Dict[str, Any]:
+        """Normalize a RedisVL document dict into the standard vector store shape."""
+        metadata_str = doc.get(FIELD_METADATA, "{}")
+        try:
+            metadata = json.loads(metadata_str)
+        except (json.JSONDecodeError, TypeError):
+            metadata = {}
+        return {
+            "id": doc.get(FIELD_DOC_ID, fallback_id),
+            "document": doc.get(FIELD_DOCUMENT, ""),
+            "metadata": metadata,
+        }
+
+    @staticmethod
+    def _matches_metadata_filter(
+        metadata: Any, metadata_filter: Optional[Dict[str, Any]]
+    ) -> bool:
+        """Check whether a decoded metadata dict satisfies all key-value filter pairs."""
+        if not metadata_filter:
+            return True
+        if not isinstance(metadata, dict):
+            return False
+        return all(metadata.get(k) == v for k, v in metadata_filter.items())
+
+    def get(
+        self,
+        ids: Optional[List[str]] = None,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict]:
         """
-        Retrieves documents from the Redis index by IDs.
-        If no IDs are provided, retrieves all documents.
+        Retrieves documents from the Redis index by IDs and optional metadata filters.
+        If no IDs are provided, retrieves matching documents (limited to 10,000 scanned results).
 
         Args:
             ids (Optional[List[str]]): The IDs of the documents to retrieve.
-                If None, retrieves all documents (limited to 10,000 results).
+                If None, scans up to 10,000 indexed documents.
+            metadata_filter (Optional[Dict[str, Any]]): Optional key-value metadata filter.
+                Because ``FIELD_METADATA`` is stored as a JSON text blob in Redis, filtering
+                matches exact decoded metadata values on retrieved records.
 
         Returns:
             List[Dict]: A list of dictionaries containing document data.
 
         Note:
-            When retrieving all documents (ids=None), results are limited to 10,000.
+            When retrieving all documents (ids=None), Redis scans at most 10,000 documents.
             For indexes with more documents, use specific IDs or implement pagination.
         """
         if FilterQuery is None:
@@ -283,40 +315,20 @@ class RedisVectorStore(VectorStoreBase):
 
         try:
             if ids is not None:
-                for doc_id in ids:
-                    doc = self.search_index.fetch(doc_id)
-                    if doc:
-                        metadata_str = doc.get(FIELD_METADATA, "{}")
-                        try:
-                            metadata = json.loads(metadata_str)
-                        except (json.JSONDecodeError, TypeError):
-                            metadata = {}
-                        results.append(
-                            {
-                                "id": doc.get(FIELD_DOC_ID, doc_id),
-                                "document": doc.get(FIELD_DOCUMENT, ""),
-                                "metadata": metadata,
-                            }
-                        )
+                raw_docs = [(doc_id, self.search_index.fetch(doc_id)) for doc_id in ids]
             else:
                 query = FilterQuery(
                     return_fields=[FIELD_DOC_ID, FIELD_DOCUMENT, FIELD_METADATA],
                     num_results=10000,
                 )
-                docs = self.search_index.query(query)
-                for doc in docs:
-                    metadata_str = doc.get(FIELD_METADATA, "{}")
-                    try:
-                        metadata = json.loads(metadata_str)
-                    except (json.JSONDecodeError, TypeError):
-                        metadata = {}
-                    results.append(
-                        {
-                            "id": doc.get(FIELD_DOC_ID, ""),
-                            "document": doc.get(FIELD_DOCUMENT, ""),
-                            "metadata": metadata,
-                        }
-                    )
+                raw_docs = [("", doc) for doc in self.search_index.query(query)]
+
+            for fallback_id, doc in raw_docs:
+                if not doc:
+                    continue
+                record = self._decode_redis_doc(doc, fallback_id=fallback_id)
+                if self._matches_metadata_filter(record["metadata"], metadata_filter):
+                    results.append(record)
 
             return results
 

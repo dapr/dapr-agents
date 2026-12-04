@@ -14,7 +14,7 @@
 from dapr_agents.storage.vectorstores import VectorStoreBase
 from dapr_agents.document.embedder import SentenceTransformerEmbedder
 from dapr_agents.document.embedder.base import EmbedderBase
-from typing import List, Dict, Optional, Iterable, Any, Literal, Union
+from typing import List, Dict, Optional, Iterable, Any, Literal, Tuple, Union
 from pydantic import Field, ConfigDict
 import uuid
 import logging
@@ -319,15 +319,38 @@ class PostgresVectorStore(VectorStoreBase):
             logger.error(f"Failed to delete documents: {e}")
             return False
 
+    @staticmethod
+    def _build_metadata_filter_clauses(
+        metadata_filter: Optional[Dict[str, Any]],
+    ) -> Tuple[List[str], List[Any]]:
+        """Build parameterized ``metadata ->> %s = %s`` SQL predicates and values."""
+        if not metadata_filter:
+            return [], []
+        # `->>` always returns text; comparing it to a non-string param (e.g. an
+        # int/bool metadata value) raises "operator does not exist" in Postgres,
+        # so match on the string form.
+        conditions: List[str] = []
+        params: List[Any] = []
+        for filter_key, filter_value in metadata_filter.items():
+            conditions.append("metadata ->> %s = %s")
+            params.extend([filter_key, str(filter_value)])
+        return conditions, params
+
     def get(
-        self, ids: Optional[List[str]] = None, with_embedding: bool = False
+        self,
+        ids: Optional[List[str]] = None,
+        with_embedding: bool = False,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
         """
-        Retrieves items from the PostgreSQL vector store by IDs. If no IDs are provided, retrieves all items.
+        Retrieves items from the PostgreSQL vector store by IDs and optional metadata filters.
+        If neither IDs nor filters are provided, retrieves all items.
 
         Args:
-            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves all items.
+            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves all matching items.
             with_embedding (bool): Whether to include embeddings in the retrieved data.
+            metadata_filter (Optional[Dict[str, Any]]): Optional key-value metadata filter
+                applied in SQL via ``metadata ->> key = value``.
 
         Returns:
             List[Dict]: A list of dictionaries containing the metadata, documents, and optionally embeddings of the retrieved items.
@@ -335,17 +358,26 @@ class PostgresVectorStore(VectorStoreBase):
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cursor:
+                    query = "SELECT id, document, metadata"
+                    if with_embedding:
+                        query += ", embedding"
+                    query += f" FROM {self.table_name}"
+
+                    conditions: List[str] = []
+                    params: List[Any] = []
                     if ids:
-                        query = "SELECT id, document, metadata"
-                        if with_embedding:
-                            query += ", embedding"
-                        query += f" FROM {self.table_name} WHERE id = ANY(%s)"
-                        cursor.execute(query, (ids,))
+                        conditions.append("id = ANY(%s)")
+                        params.append(ids)
+                    meta_conditions, meta_params = self._build_metadata_filter_clauses(
+                        metadata_filter
+                    )
+                    conditions.extend(meta_conditions)
+                    params.extend(meta_params)
+
+                    if conditions:
+                        query += " WHERE " + " AND ".join(conditions)
+                        cursor.execute(query, tuple(params))
                     else:
-                        query = "SELECT id, document, metadata"
-                        if with_embedding:
-                            query += ", embedding"
-                        query += f" FROM {self.table_name}"
                         cursor.execute(query)
 
                     # Get column names for row-to-dict conversion
@@ -445,17 +477,12 @@ class PostgresVectorStore(VectorStoreBase):
                         params = [embedding]
 
                         # Add metadata filtering conditions if provided
-                        if metadata_filter:
-                            filter_conditions = " AND ".join(
-                                ["metadata ->> %s = %s" for _ in metadata_filter]
-                            )
-                            query += f" WHERE {filter_conditions}"
-                            for filter_key, filter_value in metadata_filter.items():
-                                # `->>` always returns text; comparing it to a
-                                # non-string param (e.g. an int/bool metadata
-                                # value) raises "operator does not exist" in
-                                # Postgres, so match on the string form.
-                                params.extend([filter_key, str(filter_value)])
+                        meta_conditions, meta_params = (
+                            self._build_metadata_filter_clauses(metadata_filter)
+                        )
+                        if meta_conditions:
+                            query += " WHERE " + " AND ".join(meta_conditions)
+                            params.extend(meta_params)
 
                         # Add ordering and limit
                         query += " ORDER BY similarity DESC LIMIT %s"
