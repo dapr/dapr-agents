@@ -14,7 +14,7 @@
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from pydantic import Field
 
@@ -23,6 +23,73 @@ from dapr_agents.storage.vectorstores import VectorStoreBase
 from dapr_agents.types import AssistantMessage, MessageContent, UserMessage
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_messages_from_metadata(
+    metadata: Optional[Dict[str, Any]],
+    workflow_instance_id: Optional[str] = None,
+    include_timestamp: bool = False,
+) -> List[Dict[str, Any]]:
+    """Extract normalized message dicts from a vector store metadata record."""
+    if not metadata:
+        return []
+    if (
+        workflow_instance_id is not None
+        and metadata.get("workflow_instance_id") != workflow_instance_id
+    ):
+        return []
+
+    def _entry(role: str, content: Any) -> Dict[str, Any]:
+        msg: Dict[str, Any] = {"role": role, "content": content}
+        if include_timestamp:
+            msg["timestamp"] = metadata.get("timestamp")
+        return msg
+
+    if "user_message" in metadata and "assistant_message" in metadata:
+        return [
+            _entry("user", metadata["user_message"]),
+            _entry("assistant", metadata["assistant_message"]),
+        ]
+
+    role = metadata.get("role")
+    if role:
+        role_key = f"{role}_message"
+        if role_key in metadata:
+            return [_entry(role, metadata[role_key])]
+        if "content" in metadata:
+            return [_entry(role, metadata["content"])]
+
+    if "user_message" in metadata:
+        return [_entry("user", metadata["user_message"])]
+    if "assistant_message" in metadata:
+        return [_entry("assistant", metadata["assistant_message"])]
+    return []
+
+
+def _iter_search_matches(results: Any) -> Iterator[Tuple[float, Dict[str, Any]]]:
+    """Yield (distance, metadata) pairs across Chroma dict and list-of-dict backends."""
+    if isinstance(results, list):
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            if "vector_distance" in item and item["vector_distance"] is not None:
+                distance = float(item["vector_distance"])
+            elif "distance" in item and item["distance"] is not None:
+                distance = float(item["distance"])
+            elif "similarity" in item and item["similarity"] is not None:
+                distance = 1.0 - float(item["similarity"])
+            else:
+                distance = 0.0
+            yield distance, item.get("metadata") or {}
+        return
+
+    if isinstance(results, dict) and results.get("ids") and results["ids"][0]:
+        distances = (results.get("distances") or [[]])[0]
+        metadatas = (results.get("metadatas") or [[]])[0]
+        for idx, metadata in enumerate(metadatas):
+            raw_distance = distances[idx] if idx < len(distances) else None
+            distance = float(raw_distance) if raw_distance is not None else 0.0
+            yield distance, metadata or {}
 
 
 class ConversationVectorMemory(MemoryBase):
@@ -84,7 +151,7 @@ class ConversationVectorMemory(MemoryBase):
                     "workflow_instance_id": workflow_instance_id,
                 }
             )
-        self.vector_store.add(contents, metadatas)
+        self.vector_store.add(documents=contents, metadatas=metadatas)
 
     def add_interaction(
         self,
@@ -140,24 +207,27 @@ class ConversationVectorMemory(MemoryBase):
         if query_embeddings:
             logger.info("Getting conversations related to user's query...")
             return self.get_similar_conversation(
-                query_embeddings=query_embeddings, k=k, distance_metric=distance_metric
+                query_embeddings=query_embeddings,
+                k=k,
+                distance_metric=distance_metric,
+                workflow_instance_id=workflow_instance_id,
             )
 
         logger.info("Getting all conversations.")
-        items = self.vector_store.get(include=["documents", "metadatas"])
-        messages: List[Dict[str, Any]] = []
+        items = self.vector_store.get()
+        extracted: List[Tuple[str, Dict[str, Any]]] = []
         for item in items:
-            metadata = item["metadata"]
-            if (
-                metadata
-                and "user_message" in metadata
-                and "assistant_message" in metadata
+            metadata = item.get("metadata")
+            timestamp = (metadata or {}).get("timestamp") or ""
+            for msg in _extract_messages_from_metadata(
+                metadata,
+                workflow_instance_id=workflow_instance_id,
+                include_timestamp=False,
             ):
-                messages.append({"role": "user", "content": metadata["user_message"]})
-                messages.append(
-                    {"role": "assistant", "content": metadata["assistant_message"]}
-                )
-        return messages
+                extracted.append((timestamp, msg))
+
+        extracted.sort(key=lambda pair: pair[0])
+        return [msg for _, msg in extracted]
 
     def purge_memory(self, workflow_instance_id: str) -> None:
         """
@@ -194,6 +264,7 @@ class ConversationVectorMemory(MemoryBase):
         query_embeddings: Optional[List[List[float]]] = None,
         k: int = 4,
         distance_metric: str = "cosine",
+        workflow_instance_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Performs a similarity search in the vector store and retrieves the conversation pairs.
@@ -202,6 +273,7 @@ class ConversationVectorMemory(MemoryBase):
             query_embeddings (Optional[List[List[float]]], optional): The query embeddings. Defaults to None.
             k (int, optional): The number of results to return. Defaults to 4.
             distance_metric (str, optional): The distance metric to use ("l2", "ip", "cosine"). Defaults to "cosine".
+            workflow_instance_id (Optional[str], optional): If provided, restrict results to this workflow instance.
 
         Returns:
             List[Dict[str, Any]]: A list of user and assistant messages in chronological order, each as a dictionary with 'role', 'content', and 'timestamp'.
@@ -213,47 +285,15 @@ class ConversationVectorMemory(MemoryBase):
         )
         messages: List[Dict[str, Any]] = []
 
-        if not results or not results["ids"][0]:
-            return (
-                messages  # Return an empty list if no similar conversations are found
-            )
-
-        for idx, distance in enumerate(results["distances"][0]):
+        for distance, metadata in _iter_search_matches(results):
             if distance <= distance_threshold:
-                metadata = results["metadatas"][0][idx]
-                if metadata:
-                    timestamp = metadata.get("timestamp")
-                    if "user_message" in metadata and "assistant_message" in metadata:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": metadata["user_message"],
-                                "timestamp": timestamp,
-                            }
-                        )
-                        messages.append(
-                            {
-                                "role": "assistant",
-                                "content": metadata["assistant_message"],
-                                "timestamp": timestamp,
-                            }
-                        )
-                    elif "user_message" in metadata:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": metadata["user_message"],
-                                "timestamp": timestamp,
-                            }
-                        )
-                    elif "assistant_message" in metadata:
-                        messages.append(
-                            {
-                                "role": "assistant",
-                                "content": metadata["assistant_message"],
-                                "timestamp": timestamp,
-                            }
-                        )
+                messages.extend(
+                    _extract_messages_from_metadata(
+                        metadata,
+                        workflow_instance_id=workflow_instance_id,
+                        include_timestamp=True,
+                    )
+                )
 
-        messages.sort(key=lambda x: x.get("timestamp"))
+        messages.sort(key=lambda x: x.get("timestamp") or "")
         return messages
