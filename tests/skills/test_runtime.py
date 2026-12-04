@@ -12,6 +12,7 @@
 #
 
 import asyncio
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -32,7 +33,11 @@ from dapr_agents.skills import (
     SkillTransientAccessError,
     SkillUnsupportedMediaTypeError,
 )
-from dapr_agents.skills._runtime import SkillRuntimeAdapter
+from dapr_agents.skills._runtime import (
+    _RunCache,
+    _SkillCatalogEntry,
+    SkillRuntimeAdapter,
+)
 from dapr_agents.skills._tools import LoadSkillResult, ReadSkillResourceResult
 
 
@@ -263,6 +268,24 @@ class SkillErrorMetadataSource:
         raise AssertionError((name, path))
 
 
+class InvalidSnapshotMetadataSource:
+    async def resolve_snapshot(self, *, snapshot_id: str | None = None) -> Any:
+        return 42
+
+    async def list_metadata(
+        self, *, snapshot_id: str | None = None
+    ) -> Sequence[SkillMetadata]:
+        raise AssertionError("metadata should not be requested")
+
+    async def load_skill(self, name: str, *, snapshot_id: str | None = None) -> Skill:
+        raise AssertionError(name)
+
+    async def read_resource(
+        self, name: str, path: str, *, snapshot_id: str | None = None
+    ) -> SkillResource:
+        raise AssertionError((name, path))
+
+
 class FailingMetadataSource:
     async def resolve_snapshot(self, *, snapshot_id: str | None = None) -> str:
         return "failure"
@@ -387,6 +410,40 @@ async def test_direct_metadata_is_materialized_before_catalog_discovery(
     catalog = await adapter.discover_catalog()
 
     assert catalog[0]["description"] == "Investigate incidents."
+
+
+@pytest.mark.asyncio
+async def test_direct_source_rejects_invalid_snapshots_and_values(
+    skill: Skill,
+) -> None:
+    adapter = SkillRuntimeAdapter([skill])
+    source = adapter._sources[0]
+
+    with pytest.raises(SkillCatalogError):
+        await source.resolve_snapshot(snapshot_id="wrong-snapshot")
+    with pytest.raises(SkillCatalogError):
+        await source.list_metadata(snapshot_id="wrong-snapshot")
+    metadata = await source.list_metadata(snapshot_id=source.source_id)
+    assert metadata[0].name == skill.name
+    with pytest.raises(SkillNotFoundError):
+        await source.load_skill("other-skill", snapshot_id=source.source_id)
+    with pytest.raises(SkillNotFoundError):
+        await source.read_resource(
+            skill.name, "missing.md", snapshot_id=source.source_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_catalog_serialization_failure_is_redacted(
+    skill: Skill, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_to_dict(self: Any) -> dict[str, Any]:
+        raise RuntimeError("provider secret")
+
+    monkeypatch.setattr(_SkillCatalogEntry, "to_dict", fail_to_dict)
+
+    with pytest.raises(SkillCatalogError):
+        await SkillRuntimeAdapter([skill]).discover_catalog()
 
 
 @pytest.mark.asyncio
@@ -540,6 +597,29 @@ async def test_history_resource_results_enforce_run_budget(skill: Skill) -> None
     restored = SkillRuntimeAdapter([large_skill])
     with pytest.raises(SkillSizeLimitError):
         await restored.load("run-1", large_skill.name, catalog, history)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_media_type_is_rejected(skill: Skill) -> None:
+    document_skill = skill.model_copy(
+        update={
+            "resources": {
+                "document.pdf": SkillResource(
+                    path="document.pdf",
+                    content="document",
+                    media_type="application/pdf",
+                )
+            }
+        }
+    )
+    adapter = SkillRuntimeAdapter([document_skill])
+    catalog = await adapter.discover_catalog()
+    await adapter.load("run-1", document_skill.name, catalog)
+
+    with pytest.raises(SkillUnsupportedMediaTypeError):
+        await adapter.read_resource(
+            "run-1", document_skill.name, "document.pdf", catalog
+        )
 
 
 @pytest.mark.asyncio
@@ -741,6 +821,43 @@ async def test_source_resource_errors_and_malformed_values_use_public_errors(
 
 
 @pytest.mark.asyncio
+async def test_snapshot_provenance_is_reused_for_later_source_entries(
+    skill: Skill,
+) -> None:
+    """Only the first catalog entry needs to carry a source snapshot identifier."""
+    first = skill.model_copy(update={"name": "first-skill"})
+    second = skill.model_copy(update={"name": "second-skill"})
+    source = MultiSkillSource([first, second])
+    adapter = SkillRuntimeAdapter([source])
+    catalog = await adapter.discover_catalog()
+
+    loaded = await adapter.load("run-1", second.name, catalog)
+
+    assert loaded.name == second.name
+
+
+@pytest.mark.asyncio
+async def test_snapshot_provenance_rejects_malformed_entries(skill: Skill) -> None:
+    """Missing, invalid, or unrecoverable snapshot provenance must fail closed."""
+    adapter = SkillRuntimeAdapter([InMemorySource(skill)])
+    source = adapter._sources[0]
+    source_id = adapter._source_ids[0]
+
+    with pytest.raises(SkillCatalogError):
+        await adapter._snapshot_id_for_entry(source, {"name": skill.name}, [])
+    with pytest.raises(SkillCatalogError):
+        await adapter._snapshot_id_for_entry(
+            source,
+            {"name": skill.name, "_source_id": source_id, "_snapshot_id": 42},
+            [],
+        )
+    with pytest.raises(SkillCatalogError):
+        await adapter._snapshot_id_for_entry(
+            source, {"name": skill.name, "_source_id": source_id}, []
+        )
+
+
+@pytest.mark.asyncio
 async def test_catalog_provenance_errors_reject_missing_or_legacy_indexes(
     skill: Skill,
 ) -> None:
@@ -783,6 +900,38 @@ async def test_invalid_utf8_resource_is_rejected(skill: Skill) -> None:
         await adapter.read_resource("run-1", binary_skill.name, "invalid.txt", catalog)
 
 
+def test_inflight_helpers_ignore_completed_futures() -> None:
+    failed_pending: Future[str] = Future()
+    failed_pending.set_result("already-complete")
+    completed_pending: Future[str] = Future()
+    completed_pending.set_result("already-complete")
+    failed_inflight: dict[str, Future[str]] = {"key": failed_pending}
+    completed_inflight: dict[str, Future[str]] = {"key": completed_pending}
+
+    SkillRuntimeAdapter._fail_inflight(
+        failed_inflight, "key", failed_pending, RuntimeError("ignored")
+    )
+    SkillRuntimeAdapter._complete_inflight(
+        completed_inflight, "key", completed_pending, "ignored"
+    )
+
+    assert failed_inflight == {}
+    assert completed_inflight == {}
+
+
+@pytest.mark.asyncio
+async def test_clear_discards_run_cache(skill: Skill) -> None:
+    source = InMemorySource(skill)
+    adapter = SkillRuntimeAdapter([source])
+    catalog = await adapter.discover_catalog()
+
+    await adapter.load("run-1", skill.name, catalog)
+    adapter.clear("run-1")
+    await adapter.load("run-1", skill.name, catalog)
+
+    assert source.load_calls == 2
+
+
 def test_adapter_rejects_invalid_source_values() -> None:
     with pytest.raises(TypeError, match="Skill or SkillSource"):
         SkillRuntimeAdapter([object()])
@@ -815,6 +964,12 @@ async def test_source_load_errors_and_name_mismatches_use_public_errors(
         catalog = await adapter.discover_catalog()
         with pytest.raises(error_type):
             await adapter.load("run-1", skill.name, catalog)
+
+
+@pytest.mark.asyncio
+async def test_discovery_rejects_non_string_source_snapshot(skill: Skill) -> None:
+    with pytest.raises(SkillCatalogError):
+        await SkillRuntimeAdapter([InvalidSnapshotMetadataSource()]).discover_catalog()
 
 
 @pytest.mark.asyncio
@@ -941,6 +1096,37 @@ async def test_concurrent_duplicate_resource_reads_are_single_flight(
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_resource_completion_uses_result_published_by_other_waiter(
+    skill: Skill, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent cache winner prevents duplicate budget charging or replacement."""
+    adapter = SkillRuntimeAdapter([skill])
+    catalog = await adapter.discover_catalog()
+    await adapter.load("run-1", skill.name, catalog)
+    result = ReadSkillResourceResult(
+        name=skill.name,
+        path="references/checklist.md",
+        media_type="text/markdown",
+        content="published by another waiter",
+    )
+
+    async def fetch_resource(
+        name: str, path: str, catalog: Sequence[dict[str, Any]]
+    ) -> tuple[ReadSkillResourceResult, int]:
+        adapter._run_cache("run-1").resource_read_results[(name, path)] = result
+        return result, len(result.content.encode("utf-8"))
+
+    monkeypatch.setattr(adapter, "_fetch_resource", fetch_resource)
+
+    restored = await adapter.read_resource(
+        "run-1", skill.name, "references/checklist.md", catalog
+    )
+
+    assert restored == result
+
+
+@pytest.mark.asyncio
 async def test_concurrent_resource_reads_enforce_run_budget() -> None:
     """Concurrent resource completion must still enforce the run-wide byte budget."""
     resources = {
@@ -975,6 +1161,18 @@ async def test_concurrent_resource_reads_enforce_run_budget() -> None:
     )
     assert sum(isinstance(result, SkillSizeLimitError) for result in results) == 1
     assert source.read_calls == len(resources)
+
+
+@pytest.mark.asyncio
+async def test_history_rehydration_ignores_unrelated_messages() -> None:
+    cache = _RunCache()
+
+    SkillRuntimeAdapter._rehydrate_history_message(
+        cache, {"name": "unrelated_tool", "content": "{}"}
+    )
+
+    assert cache.skill_load_results == {}
+    assert cache.resource_read_results == {}
 
 
 @pytest.mark.asyncio
@@ -1014,6 +1212,70 @@ async def test_history_reconstruction_accepts_objects_and_ignores_malformed() ->
     )
     assert source.load_calls == 0
     assert source.read_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_history_resource_not_listed_in_activation_is_rejected(
+    skill: Skill,
+) -> None:
+    """History cannot authorize a resource omitted from the activation result."""
+    source = InMemorySource(skill)
+    adapter = SkillRuntimeAdapter([source])
+    catalog = await adapter.discover_catalog()
+    loaded = LoadSkillResult(
+        name=skill.name,
+        instructions=skill.instructions,
+        available_resources=["other.md"],
+    )
+    history = [
+        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
+        {
+            "role": "tool",
+            "name": "read_skill_resource",
+            "content": ReadSkillResourceResult(
+                name=skill.name,
+                path="references/checklist.md",
+                media_type="text/markdown",
+                content="stale history",
+            ).model_dump_json(),
+        },
+    ]
+
+    restored = SkillRuntimeAdapter([source])
+    with pytest.raises(SkillNotFoundError):
+        await restored.read_resource(
+            "run-1", skill.name, "references/checklist.md", catalog, history
+        )
+
+    assert source.read_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_history_resource_over_max_size_is_rejected(skill: Skill) -> None:
+    """Replayed resource content remains subject to the individual byte limit."""
+    adapter = SkillRuntimeAdapter([skill])
+    catalog = await adapter.discover_catalog()
+    loaded = LoadSkillResult(
+        name=skill.name,
+        instructions=skill.instructions,
+        available_resources=["references/checklist.md"],
+    )
+    history = [
+        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
+        {
+            "role": "tool",
+            "name": "read_skill_resource",
+            "content": ReadSkillResourceResult(
+                name=skill.name,
+                path="references/checklist.md",
+                media_type="text/markdown",
+                content="x" * (MAX_RESOURCE_BYTES + 1),
+            ).model_dump_json(),
+        },
+    ]
+
+    with pytest.raises(SkillSizeLimitError):
+        await adapter.load("run-1", skill.name, catalog, history)
 
 
 @pytest.mark.asyncio

@@ -309,6 +309,7 @@ class DurableSkillRuntime:
         if cached is not None:
             catalog = cached.get("catalog")
             self._state_store.validate_catalog(catalog)
+            # Defensive check; the validated catalog must be a list.
             if not isinstance(catalog, list):
                 raise SkillCatalogError()
             return catalog

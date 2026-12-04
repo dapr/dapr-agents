@@ -11,7 +11,10 @@
 # limitations under the License.
 #
 
-from dapr_agents.skills._tools import build_skill_tools
+import pytest
+
+from dapr_agents.skills import SkillAccessError
+from dapr_agents.skills._tools import _skill_tool_placeholder, build_skill_tools
 
 
 def test_skill_tools_have_stable_names_and_argument_schemas() -> None:
@@ -41,3 +44,8 @@ def test_skill_tools_have_stable_names_and_argument_schemas() -> None:
         "list."
     )
     assert set(read_schema["properties"]) == {"name", "path"}
+
+
+def test_skill_tool_placeholder_fails_closed() -> None:
+    with pytest.raises(SkillAccessError):
+        _skill_tool_placeholder()

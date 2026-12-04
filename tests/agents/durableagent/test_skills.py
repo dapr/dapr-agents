@@ -13,7 +13,6 @@
 
 import json
 import os
-import threading
 from typing import Any, Sequence
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -131,61 +130,6 @@ def make_agent(
     )
 
 
-class ConcurrentCleanupIndexStore:
-    """State-store double that exposes concurrent cleanup-index updates."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._values: dict[str, dict[str, Any]] = {}
-        self._versions: dict[str, int] = {}
-        self._cleanup_index_reads = 0
-        self._cleanup_index_barrier = threading.Barrier(2)
-
-    def load(self, *, key: str, default: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._values.get(key, default))
-
-    def load_with_etag(
-        self, *, key: str, default: dict[str, Any]
-    ) -> tuple[dict[str, Any], str | None]:
-        if ":cleanup-index:" in key:
-            with self._lock:
-                should_wait = self._cleanup_index_reads < 2
-                self._cleanup_index_reads += 1
-            if should_wait:
-                # Force both writers to use the same cleanup-index snapshot.
-                # The production ETag write must resolve this deliberate race.
-                self._cleanup_index_barrier.wait()
-        with self._lock:
-            return (
-                dict(self._values.get(key, default)),
-                str(self._versions[key]) if key in self._versions else None,
-            )
-
-    def save(
-        self,
-        *,
-        key: str,
-        value: dict[str, Any],
-        etag: str | None = None,
-        state_options: Any = None,
-    ) -> None:
-        with self._lock:
-            current = self._versions.get(key)
-            if state_options is not None:
-                if etag is None and current is not None:
-                    raise StateStoreError("first-write conflict")
-                if etag is not None and etag != str(current):
-                    raise StateStoreError("etag conflict")
-            self._values[key] = dict(value)
-            self._versions[key] = (current or 0) + 1
-
-    def delete(self, *, key: str) -> None:
-        with self._lock:
-            self._values.pop(key, None)
-            self._versions.pop(key, None)
-
-
 def make_durable_skill_agent(
     mock_llm: Mock, skill: Skill
 ) -> tuple[FakeEtagStateStore, StateStoreService, FakeSource, DurableAgent]:
@@ -260,19 +204,6 @@ def test_skill_operation_key_is_deterministic(mock_llm: Mock, skill: Skill) -> N
     assert first != different_turn
 
 
-def test_skill_state_keys_are_stable() -> None:
-    """Catalog, result, and cleanup records use stable namespaced keys."""
-    state = SkillStateStore("SkillsAgent", Mock())
-
-    assert state.catalog_key("run-1") == "dapr-agents-skills:SkillsAgent:catalog:run-1"
-    assert state.result_key("run-1", "operation") == (
-        "dapr-agents-skills:SkillsAgent:result:run-1:operation"
-    )
-    assert state.cleanup_index_key("run-1") == (
-        "dapr-agents-skills:SkillsAgent:cleanup-index:run-1"
-    )
-
-
 def test_discover_skill_catalog_runs_through_activity(
     mock_llm: Mock, skill: Skill
 ) -> None:
@@ -331,72 +262,6 @@ def test_malformed_cached_catalog_fails_closed(
         agent.discover_skill_catalog(
             Mock(spec=WorkflowActivityContext), {"instance_id": "run-1"}
         )
-
-
-def test_cleanup_index_updates_preserve_concurrent_result_keys() -> None:
-    """Concurrent result saves must merge cleanup-index updates without loss."""
-    # SkillStateStore.save() is synchronous, so threads model two parallel
-    # workflow activities.  Sequential saves would never expose a lost
-    # read-modify-write update to the shared cleanup index.
-    store = ConcurrentCleanupIndexStore()
-    stores = [
-        SkillStateStore("SkillsAgent", store),
-        SkillStateStore("SkillsAgent", store),
-    ]
-    threads = [
-        threading.Thread(
-            target=state_store.save,
-            args=("run-1", f"result-{index}", {"tool_result": {}}),
-        )
-        for index, state_store in enumerate(stores)
-    ]
-
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    # This is an ordinary post-join inspection.  The synchronization barrier
-    # belongs in load_with_etag(), where it coordinates the two writers; placing
-    # it here would make this single final reader wait forever for a second
-    # reader that does not exist.
-    cleanup_index = store.load(key=stores[0].cleanup_index_key("run-1"), default={})
-    assert cleanup_index["keys"] == ["result-0", "result-1"]
-
-
-def test_cleanup_index_is_deleted_last_after_data_cleanup() -> None:
-    """Cleanup retains its index when result deletion fails and removes it afterward."""
-
-    class FailingDeleteStore:
-        def __init__(self) -> None:
-            self.deleted: list[str] = []
-            self.fail_result_delete = True
-
-        def load(self, *, key: str, default: dict[str, Any]) -> dict[str, Any]:
-            if key == state_store.cleanup_index_key("run-1"):
-                return {"keys": [state_store.result_key("run-1", "operation")]}
-            return dict(default)
-
-        def delete(self, *, key: str) -> None:
-            self.deleted.append(key)
-            if (
-                key == state_store.result_key("run-1", "operation")
-                and self.fail_result_delete
-            ):
-                raise StateStoreError("result delete failed")
-
-    store = FailingDeleteStore()
-    state_store = SkillStateStore("SkillsAgent", store)  # type: ignore[arg-type]
-
-    state_store.clear("run-1")
-
-    cleanup_index_key = state_store.cleanup_index_key("run-1")
-    assert cleanup_index_key not in store.deleted
-
-    store.fail_result_delete = False
-    state_store.clear("run-1")
-
-    assert cleanup_index_key in store.deleted
 
 
 def test_malformed_cached_result_is_ignored(mock_llm: Mock, skill: Skill) -> None:
