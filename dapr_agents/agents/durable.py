@@ -2678,20 +2678,30 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             chat_history=chat_history,
         )
         skill_catalog = payload.get("skill_catalog")
+
+        # Persist only the base system messages; keep the skill catalog out
+        # of conversation state.
+        self._sync_system_messages_with_state(instance_id, messages, entry=entry)
+
         if skill_catalog and self._skill_runtime is not None:
-            # Keep the discovered catalog in a separate system message so it
-            # cannot mutate the caller's base prompt; prompt_section also
-            # applies the fixed non-authoritative skill guardrail.
+            # Add the skill catalog as a separate system message with the
+            # non-authoritative guardrail, after leading system messages and
+            # before the first non-system message.
+            catalog_index = next(
+                (
+                    index
+                    for index, message in enumerate(messages)
+                    if message.get("role") != "system"
+                ),
+                len(messages),
+            )
             messages.insert(
-                1,
+                catalog_index,
                 {
                     "role": "system",
                     "content": self._skill_runtime.prompt_section(skill_catalog),
                 },
             )
-
-        # Sync current system messages into per-instance state
-        self._sync_system_messages_with_state(instance_id, messages, entry=entry)
 
         # Persist the user's turn (if any) into the instance timeline + memory
         # Only process and print user message if task is provided (initial turn)

@@ -599,7 +599,18 @@ def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
         return_value=MagicMock(messages=[], stream_context=None)
     )
     agent._reconstruct_conversation_history = Mock(return_value=[])
-    agent._sync_system_messages_with_state = Mock()
+    synced_messages: list[dict[str, Any]] = []
+
+    def capture_sync(
+        _instance_id: str,
+        messages: Sequence[dict[str, Any]],
+        *,
+        entry: Any,
+    ) -> None:
+        # Snapshot the list at sync time; catalog insertion mutates it afterward.
+        synced_messages.extend(dict(message) for message in messages)
+
+    agent._sync_system_messages_with_state = Mock(side_effect=capture_sync)
     agent._process_user_message = Mock()
     agent._save_assistant_message = Mock()
     agent.save_state = Mock()
@@ -621,6 +632,12 @@ def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
         {"instance_id": "run-1", "task": None, "skill_catalog": catalog},
     )
     first_messages = agent.llm.generate.call_args.kwargs["messages"]
+    # Catalog insertion happens after synchronization, so it must not be persisted.
+    assert not any(
+        message.get("content", "").startswith("# Available Skills")
+        for message in synced_messages
+        if message.get("role") == "system"
+    )
 
     agent._apply_config_update(
         "agent_system_prompt", "Hot-reloaded system instruction."
@@ -634,6 +651,59 @@ def test_skill_catalog_coexists_with_reloaded_base_system_prompt(
     assert first_messages[1]["content"].startswith("# Available Skills")
     assert reloaded_messages[0]["content"] == "Hot-reloaded system instruction."
     assert reloaded_messages[1]["content"] == first_messages[1]["content"]
+    # Rebuilding the prompt on later turns must not duplicate the catalog section.
+    assert (
+        sum(
+            message.get("content", "").startswith("# Available Skills")
+            for message in reloaded_messages
+        )
+        == 1
+    )
+
+
+def test_skill_catalog_precedes_history_without_a_leading_system_message(
+    mock_llm: Mock, skill: Skill
+) -> None:
+    """Catalog insertion must not assume a base system message exists."""
+    agent = make_agent(mock_llm, [skill])
+    agent.llm.generate = Mock(
+        return_value=LLMChatResponse(
+            results=[
+                LLMChatCandidate(
+                    message=AssistantMessage(content="done"), finish_reason="stop"
+                )
+            ]
+        )
+    )
+    agent.prompting_helper.build_initial_messages = Mock(
+        return_value=[{"role": "user", "content": "history"}]
+    )
+    agent._infra.get_state = Mock(
+        return_value=MagicMock(messages=[], stream_context=None)
+    )
+    agent._reconstruct_conversation_history = Mock(return_value=[])
+    agent._sync_system_messages_with_state = Mock()
+    agent._process_user_message = Mock()
+    agent._save_assistant_message = Mock()
+    agent.save_state = Mock()
+    agent._get_last_user_message = Mock(return_value=None)
+    agent.text_formatter = Mock()
+    ctx = Mock(spec=WorkflowActivityContext)
+    ctx.workflow_id = "run-1"
+    ctx.task_id = 1
+
+    agent.call_llm(
+        ctx,
+        {
+            "instance_id": "run-1",
+            "task": None,
+            "skill_catalog": [{"name": skill.name, "description": skill.description}],
+        },
+    )
+
+    messages = agent.llm.generate.call_args.kwargs["messages"]
+    assert messages[0]["content"].startswith("# Available Skills")
+    assert messages[1] == {"role": "user", "content": "history"}
 
 
 def test_run_tool_routes_skill_calls_and_enforces_activation(
