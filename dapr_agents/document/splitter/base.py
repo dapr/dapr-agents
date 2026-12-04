@@ -272,6 +272,9 @@ class SplitterBase(BaseModel, ABC):
           or `None` when the chunk has no exact source span.
         - `chunk_length` (int): Length of the chunk according to `chunk_size_function`.
 
+        When both offsets are present, `doc.text[start_index:end_index]`
+        equals the returned chunk's text.
+
         Args:
             documents (List[Document]): List of documents to be split.
 
