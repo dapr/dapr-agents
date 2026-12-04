@@ -11,6 +11,7 @@
 # limitations under the License.
 #
 
+import inspect
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -23,6 +24,9 @@ from dapr_agents.storage.vectorstores import VectorStoreBase
 from dapr_agents.types import AssistantMessage, MessageContent, UserMessage
 
 logger = logging.getLogger(__name__)
+
+_OVERFETCH_MULTIPLIER = 5
+_POSTGRES_DISTANCE_METRIC_MAP = {"ip": "inner_product"}
 
 
 def _extract_messages_from_metadata(
@@ -67,29 +71,49 @@ def _extract_messages_from_metadata(
 
 
 def _iter_search_matches(results: Any) -> Iterator[Tuple[float, Dict[str, Any]]]:
-    """Yield (distance, metadata) pairs across Chroma dict and list-of-dict backends."""
+    """Yield (distance, metadata) pairs across Chroma dict and list-of-dict backends.
+
+    For list-of-dict backends (such as ``PostgresVectorStore`` and ``RedisVectorStore``),
+    ``similarity`` is converted via ``1.0 - similarity``, which matches
+    ``PostgresVectorStore.search_similar()`` (where ``similarity = 1 - (embedding <op> %s)``
+    across ``cosine``, ``l2``, and ``inner_product``). Records without a usable numeric
+    distance or similarity score are skipped with a warning instead of defaulting to
+    ``0.0``.
+    """
     if isinstance(results, list):
         for item in results:
             if not isinstance(item, dict):
                 continue
-            if "vector_distance" in item and item["vector_distance"] is not None:
+            if item.get("vector_distance") is not None:
                 distance = float(item["vector_distance"])
-            elif "distance" in item and item["distance"] is not None:
+            elif item.get("distance") is not None:
                 distance = float(item["distance"])
-            elif "similarity" in item and item["similarity"] is not None:
+            elif item.get("similarity") is not None:
                 distance = 1.0 - float(item["similarity"])
             else:
-                distance = 0.0
+                logger.warning(
+                    "Skipping search match without vector_distance, distance, or similarity score: id=%s",
+                    item.get("id"),
+                )
+                continue
             yield distance, item.get("metadata") or {}
         return
 
     if isinstance(results, dict) and results.get("ids") and results["ids"][0]:
-        distances = (results.get("distances") or [[]])[0]
+        ids = results["ids"][0]
+        distances_outer = results.get("distances")
+        distances = distances_outer[0] if distances_outer else []
         metadatas = (results.get("metadatas") or [[]])[0]
         for idx, metadata in enumerate(metadatas):
             raw_distance = distances[idx] if idx < len(distances) else None
-            distance = float(raw_distance) if raw_distance is not None else 0.0
-            yield distance, metadata or {}
+            if raw_distance is None:
+                item_id = ids[idx] if idx < len(ids) else None
+                logger.warning(
+                    "Skipping Chroma search match without distance score: id=%s",
+                    item_id,
+                )
+                continue
+            yield float(raw_distance), metadata or {}
 
 
 class ConversationVectorMemory(MemoryBase):
@@ -201,6 +225,12 @@ class ConversationVectorMemory(MemoryBase):
             k: The number of similar results to retrieve. Defaults to 4.
             distance_metric: The distance metric to use ("l2", "ip", "cosine"). Defaults to "cosine".
 
+        Note:
+            ``VectorStoreBase.get()`` does not currently define a metadata filter
+            parameter across backends, so when ``query_embeddings`` is ``None`` all
+            items are fetched via ``self.vector_store.get()`` and filtered by
+            ``workflow_instance_id`` in Python.
+
         Returns:
             A list of all stored or similar messages as dictionaries with 'role' and 'content'.
         """
@@ -259,6 +289,66 @@ class ConversationVectorMemory(MemoryBase):
         """
         self.vector_store.reset()
 
+    def _search_similar_for_workflow(
+        self,
+        query_embeddings: Optional[List[List[float]]],
+        k: int,
+        distance_metric: str,
+        workflow_instance_id: Optional[str],
+    ) -> Tuple[Any, bool]:
+        """Execute similarity search using backend filtering when available.
+
+        Returns:
+            Tuple[Any, bool]: ``(raw_results, backend_filtered)`` where ``backend_filtered``
+            is ``True`` if the backend already restricted results to ``workflow_instance_id``.
+        """
+        search_params = inspect.signature(self.vector_store.search_similar).parameters
+        extra_kwargs: Dict[str, Any] = {}
+        if "distance_metric" in search_params:
+            extra_kwargs["distance_metric"] = _POSTGRES_DISTANCE_METRIC_MAP.get(
+                distance_metric, distance_metric
+            )
+
+        if workflow_instance_id is None:
+            return (
+                self.vector_store.search_similar(
+                    query_embeddings=query_embeddings, k=k, **extra_kwargs
+                ),
+                True,
+            )
+
+        query_with_filters = getattr(self.vector_store, "query_with_filters", None)
+        if callable(query_with_filters):
+            return (
+                query_with_filters(
+                    query_embeddings=query_embeddings,
+                    k=k,
+                    where={"workflow_instance_id": workflow_instance_id},
+                ),
+                True,
+            )
+
+        if "metadata_filter" in search_params:
+            return (
+                self.vector_store.search_similar(
+                    query_embeddings=query_embeddings,
+                    k=k,
+                    metadata_filter={"workflow_instance_id": workflow_instance_id},
+                    **extra_kwargs,
+                ),
+                True,
+            )
+
+        # Backends without metadata filtering on search_similar (e.g., RedisVectorStore)
+        # over-fetch so cross-workflow records don't crowd out matches for this workflow.
+        fetch_k = max(k * _OVERFETCH_MULTIPLIER, k)
+        return (
+            self.vector_store.search_similar(
+                query_embeddings=query_embeddings, k=fetch_k, **extra_kwargs
+            ),
+            False,
+        )
+
     def get_similar_conversation(
         self,
         query_embeddings: Optional[List[List[float]]] = None,
@@ -269,6 +359,19 @@ class ConversationVectorMemory(MemoryBase):
         """
         Performs a similarity search in the vector store and retrieves the conversation pairs.
 
+        When ``workflow_instance_id`` is provided, backend-side metadata filtering is used
+        if the store supports it (``ChromaVectorStore.query_with_filters`` or an explicit
+        ``metadata_filter`` parameter on ``search_similar`` such as ``PostgresVectorStore``).
+        Otherwise, this method over-fetches by ``5 * k`` before filtering to
+        ``workflow_instance_id`` and trimming back to ``k`` matched records.
+
+        Note:
+            For list-of-dict backends returning ``similarity`` (``PostgresVectorStore``),
+            distance is computed as ``1.0 - similarity`` and ``distance_metric`` is
+            forwarded (mapping ``"ip"`` to ``"inner_product"``). Note that pgvector's
+            ``<#>`` inner-product operator uses negative inner product, whose scale differs
+            from cosine/Redis ``ip`` distance (``1 - dot``).
+
         Args:
             query_embeddings (Optional[List[List[float]]], optional): The query embeddings. Defaults to None.
             k (int, optional): The number of results to return. Defaults to 4.
@@ -278,22 +381,32 @@ class ConversationVectorMemory(MemoryBase):
         Returns:
             List[Dict[str, Any]]: A list of user and assistant messages in chronological order, each as a dictionary with 'role', 'content', and 'timestamp'.
         """
+        if k <= 0:
+            return []
+
         distance_thresholds = {"l2": 1.0, "ip": 0.5, "cosine": 0.75}
         distance_threshold = distance_thresholds.get(distance_metric, 0.75)
-        results = self.vector_store.search_similar(
-            query_embeddings=query_embeddings, k=k
+        results, backend_filtered = self._search_similar_for_workflow(
+            query_embeddings=query_embeddings,
+            k=k,
+            distance_metric=distance_metric,
+            workflow_instance_id=workflow_instance_id,
         )
         messages: List[Dict[str, Any]] = []
+        matched_records = 0
 
         for distance, metadata in _iter_search_matches(results):
             if distance <= distance_threshold:
-                messages.extend(
-                    _extract_messages_from_metadata(
-                        metadata,
-                        workflow_instance_id=workflow_instance_id,
-                        include_timestamp=True,
-                    )
+                extracted = _extract_messages_from_metadata(
+                    metadata,
+                    workflow_instance_id=workflow_instance_id,
+                    include_timestamp=True,
                 )
+                if extracted:
+                    messages.extend(extracted)
+                    matched_records += 1
+                    if not backend_filtered and matched_records >= k:
+                        break
 
         messages.sort(key=lambda x: x.get("timestamp") or "")
         return messages
