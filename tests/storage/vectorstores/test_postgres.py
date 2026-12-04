@@ -57,8 +57,18 @@ def pg_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, "pgvector", fake_pgvector)
     monkeypatch.setitem(sys.modules, "pgvector.psycopg", fake_pgvector_psycopg)
 
+    class _FakeJsonb:
+        def __init__(self, obj):
+            self.obj = obj
+
+        def __eq__(self, other):
+            return isinstance(other, _FakeJsonb) and self.obj == other.obj
+
+        def __repr__(self):
+            return f"Jsonb({self.obj!r})"
+
     fake_psycopg_json = ModuleType("psycopg.types.json")
-    fake_psycopg_json.Jsonb = lambda value: value
+    fake_psycopg_json.Jsonb = _FakeJsonb
     fake_psycopg_types = ModuleType("psycopg.types")
     fake_psycopg_types.json = fake_psycopg_json
     fake_psycopg = ModuleType("psycopg")
@@ -96,17 +106,18 @@ class TestSearchSimilarDistanceMetricValidation:
 
 
 class TestSearchSimilarMetadataFilterBinding:
-    def test_non_string_filter_value_is_stringified_for_binding(
+    def test_metadata_filter_uses_jsonb_containment_preserving_types(
         self, store, pg_modules
     ):
+        from psycopg.types.json import Jsonb
+
         store.search_similar(
             query_embeddings=[0.1, 0.2], metadata_filter={"page": 3, "verified": True}
         )
-        params = pg_modules.execute.call_args[0][1]
-        assert "page" in params
-        assert params[params.index("page") + 1] == "3"
-        assert "verified" in params
-        assert params[params.index("verified") + 1] == "True"
+        query, params = pg_modules.execute.call_args[0]
+        assert "metadata @> %s AND metadata @> %s" in query
+        assert Jsonb({"page": 3}) in params
+        assert Jsonb({"verified": True}) in params
 
     def test_embedding_is_bound_as_parameter_not_interpolated(self, store, pg_modules):
         store.search_similar(query_embeddings=[0.1, 0.2])
@@ -200,3 +211,60 @@ class TestAddIterableDocuments:
             ("id-1", "first"),
             ("id-2", "second"),
         ]
+
+
+class TestGetMetadataFilter:
+    def test_get_without_ids_or_filter_executes_unfiltered(self, store, pg_modules):
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [("id",), ("document",), ("metadata",)]
+        pg_modules.fetchall.return_value = [("1", "doc1", {"wf": "a"})]
+
+        rows = store.get()
+
+        assert rows == [{"id": "1", "document": "doc1", "metadata": {"wf": "a"}}]
+        assert len(pg_modules.execute.call_args[0]) == 1
+        assert "WHERE" not in pg_modules.execute.call_args[0][0]
+
+    def test_get_with_metadata_filter_only(self, store, pg_modules):
+        from psycopg.types.json import Jsonb
+
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [("id",), ("document",), ("metadata",)]
+        pg_modules.fetchall.return_value = []
+
+        store.get(metadata_filter={"workflow_instance_id": "wf-1", "round": 2})
+
+        query, params = pg_modules.execute.call_args[0]
+        assert "WHERE metadata @> %s AND metadata @> %s" in query
+        assert params == (
+            Jsonb({"workflow_instance_id": "wf-1"}),
+            Jsonb({"round": 2}),
+        )
+
+    def test_get_combines_ids_and_metadata_filter(self, store, pg_modules):
+        from psycopg.types.json import Jsonb
+
+        pg_modules.execute.reset_mock()
+        pg_modules.description = [
+            ("id",),
+            ("document",),
+            ("metadata",),
+            ("embedding",),
+        ]
+        pg_modules.fetchall.return_value = []
+
+        store.get(
+            ids=["1", "2"],
+            with_embedding=True,
+            metadata_filter={"active": True},
+        )
+
+        query, params = pg_modules.execute.call_args[0]
+        assert "SELECT id, document, metadata, embedding" in query
+        assert "WHERE id = ANY(%s) AND metadata @> %s" in query
+        assert params == (["1", "2"], Jsonb({"active": True}))
+        assert params[1].obj["active"] is True
+
+    def test_get_requires_metadata_filter_to_be_keyword_only(self, store):
+        with pytest.raises(TypeError):
+            store.get(None, False, {"active": True})
