@@ -1164,6 +1164,7 @@ async def test_concurrent_resource_reads_enforce_run_budget() -> None:
     source.release.set()
     results = await asyncio.gather(*reads, return_exceptions=True)
 
+    # Four max-sized resources fit; the next completion must hit the run budget.
     assert sum(isinstance(result, ReadSkillResourceResult) for result in results) == (
         MAX_RUN_RESOURCE_BYTES // MAX_RESOURCE_BYTES
     )

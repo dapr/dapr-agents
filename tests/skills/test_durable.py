@@ -423,6 +423,7 @@ def test_durable_runtime_keeps_instruction_like_descriptions_as_catalog_data(
     section = runtime.prompt_section([{"name": skill.name, "description": description}])
 
     assert f"- {skill.name}: {json.dumps(description)}" in section
+    # Instruction-like text must remain inside the delimited catalog section.
     assert section.index("<available-skills>") < section.index(description.split()[0])
     assert section.index(description.split()[0]) < section.index("</available-skills>")
 

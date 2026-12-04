@@ -624,6 +624,7 @@ def test_agent_workflow_patches_skill_discovery_activity(patched: bool) -> None:
     discovery_name = agent._activity_name(agent.discover_skill_catalog)
     if patched:
         assert discovery_name in activity_names
+        # Initial state recording must remain before patched skill discovery.
         assert activity_names.index(discovery_name) == 1
     else:
         assert discovery_name not in activity_names
