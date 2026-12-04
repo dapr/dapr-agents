@@ -70,13 +70,18 @@ def _extract_messages_from_metadata(
     return []
 
 
-def _iter_search_matches(results: Any) -> Iterator[Tuple[float, Dict[str, Any]]]:
+def _iter_search_matches(
+    results: Any, similarity_offset: float = 1.0
+) -> Iterator[Tuple[float, Dict[str, Any]]]:
     """Yield (distance, metadata) pairs across Chroma dict and list-of-dict backends.
 
     For list-of-dict backends (such as ``PostgresVectorStore`` and ``RedisVectorStore``),
-    ``similarity`` is converted via ``1.0 - similarity``, which matches
-    ``PostgresVectorStore.search_similar()`` (where ``similarity = 1 - (embedding <op> %s)``
-    across ``cosine``, ``l2``, and ``inner_product``). Records without a usable numeric
+    ``similarity`` is converted via ``similarity_offset - similarity``. By default
+    ``similarity_offset=1.0``, matching ``PostgresVectorStore.search_similar()`` for
+    ``"cosine"`` and ``"l2"`` (where ``similarity = 1 - (embedding <op> %s)``). When
+    ``"inner_product"`` is forwarded to pgvector, ``<#>`` evaluates to ``-dot``, so
+    ``similarity = 1 + dot`` and ``similarity_offset=2.0`` recovers ``1 - dot`` to match
+    the ``"ip"`` threshold scale of other backends. Records without a usable numeric
     distance or similarity score are skipped with a warning instead of defaulting to
     ``0.0``.
     """
@@ -89,7 +94,7 @@ def _iter_search_matches(results: Any) -> Iterator[Tuple[float, Dict[str, Any]]]
             elif item.get("distance") is not None:
                 distance = float(item["distance"])
             elif item.get("similarity") is not None:
-                distance = 1.0 - float(item["similarity"])
+                distance = similarity_offset - float(item["similarity"])
             else:
                 logger.warning(
                     "Skipping search match without vector_distance, distance, or similarity score: id=%s",
@@ -295,19 +300,25 @@ class ConversationVectorMemory(MemoryBase):
         k: int,
         distance_metric: str,
         workflow_instance_id: Optional[str],
-    ) -> Tuple[Any, bool]:
+    ) -> Tuple[Any, bool, float]:
         """Execute similarity search using backend filtering when available.
 
         Returns:
-            Tuple[Any, bool]: ``(raw_results, backend_filtered)`` where ``backend_filtered``
-            is ``True`` if the backend already restricted results to ``workflow_instance_id``.
+            Tuple[Any, bool, float]: ``(raw_results, backend_filtered, similarity_offset)``
+            where ``backend_filtered`` is ``True`` if the backend already restricted
+            results to ``workflow_instance_id``, and ``similarity_offset`` converts
+            returned ``similarity`` scores to distances on the threshold scale.
         """
         search_params = inspect.signature(self.vector_store.search_similar).parameters
         extra_kwargs: Dict[str, Any] = {}
+        similarity_offset = 1.0
         if "distance_metric" in search_params:
-            extra_kwargs["distance_metric"] = _POSTGRES_DISTANCE_METRIC_MAP.get(
+            forwarded_metric = _POSTGRES_DISTANCE_METRIC_MAP.get(
                 distance_metric, distance_metric
             )
+            extra_kwargs["distance_metric"] = forwarded_metric
+            if forwarded_metric == "inner_product":
+                similarity_offset = 2.0
 
         if workflow_instance_id is None:
             return (
@@ -315,6 +326,7 @@ class ConversationVectorMemory(MemoryBase):
                     query_embeddings=query_embeddings, k=k, **extra_kwargs
                 ),
                 True,
+                similarity_offset,
             )
 
         query_with_filters = getattr(self.vector_store, "query_with_filters", None)
@@ -326,6 +338,7 @@ class ConversationVectorMemory(MemoryBase):
                     where={"workflow_instance_id": workflow_instance_id},
                 ),
                 True,
+                similarity_offset,
             )
 
         if "metadata_filter" in search_params:
@@ -337,6 +350,7 @@ class ConversationVectorMemory(MemoryBase):
                     **extra_kwargs,
                 ),
                 True,
+                similarity_offset,
             )
 
         # Backends without metadata filtering on search_similar (e.g., RedisVectorStore)
@@ -347,6 +361,7 @@ class ConversationVectorMemory(MemoryBase):
                 query_embeddings=query_embeddings, k=fetch_k, **extra_kwargs
             ),
             False,
+            similarity_offset,
         )
 
     def get_similar_conversation(
@@ -367,10 +382,11 @@ class ConversationVectorMemory(MemoryBase):
 
         Note:
             For list-of-dict backends returning ``similarity`` (``PostgresVectorStore``),
-            distance is computed as ``1.0 - similarity`` and ``distance_metric`` is
-            forwarded (mapping ``"ip"`` to ``"inner_product"``). Note that pgvector's
-            ``<#>`` inner-product operator uses negative inner product, whose scale differs
-            from cosine/Redis ``ip`` distance (``1 - dot``).
+            ``distance_metric`` is forwarded (mapping ``"ip"`` to ``"inner_product"``).
+            Distance is computed as ``1.0 - similarity`` for ``"cosine"`` and ``"l2"``,
+            and ``2.0 - similarity`` for ``"inner_product"`` (since pgvector's ``<#>``
+            operator yields ``-dot``, giving ``similarity = 1 + dot`` and converting to
+            ``1 - dot`` on the same scale as Chroma/Redis ``"ip"``).
 
         Args:
             query_embeddings (Optional[List[List[float]]], optional): The query embeddings. Defaults to None.
@@ -386,16 +402,20 @@ class ConversationVectorMemory(MemoryBase):
 
         distance_thresholds = {"l2": 1.0, "ip": 0.5, "cosine": 0.75}
         distance_threshold = distance_thresholds.get(distance_metric, 0.75)
-        results, backend_filtered = self._search_similar_for_workflow(
-            query_embeddings=query_embeddings,
-            k=k,
-            distance_metric=distance_metric,
-            workflow_instance_id=workflow_instance_id,
+        results, backend_filtered, similarity_offset = (
+            self._search_similar_for_workflow(
+                query_embeddings=query_embeddings,
+                k=k,
+                distance_metric=distance_metric,
+                workflow_instance_id=workflow_instance_id,
+            )
         )
         messages: List[Dict[str, Any]] = []
         matched_records = 0
 
-        for distance, metadata in _iter_search_matches(results):
+        for distance, metadata in _iter_search_matches(
+            results, similarity_offset=similarity_offset
+        ):
             if distance <= distance_threshold:
                 extracted = _extract_messages_from_metadata(
                     metadata,

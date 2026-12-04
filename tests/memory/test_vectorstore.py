@@ -333,18 +333,41 @@ def test_postgres_style_metadata_filter_and_distance_metric_forwarding():
                     "metadata_filter": metadata_filter,
                 }
             )
+            # Simulate PostgresVectorStore SQL: similarity = 1 - (embedding <#> q) = 1 + dot
             return [
                 {
                     "id": "1",
-                    "document": "wf1",
-                    "similarity": 0.95,
+                    "document": "wf1-relevant",
+                    "similarity": 1.95,  # dot = 0.95 -> distance = 0.05 <= 0.5 (keep)
                     "metadata": {
                         "role": "user",
                         "user_message": "wf1",
                         "workflow_instance_id": "wf-1",
                         "timestamp": "2026-01-01T00:00:00+00:00",
                     },
-                }
+                },
+                {
+                    "id": "2",
+                    "document": "wf1-orthogonal",
+                    "similarity": 1.0,  # dot = 0.0 -> distance = 1.0 > 0.5 (filter out)
+                    "metadata": {
+                        "role": "user",
+                        "user_message": "wf1-orthogonal",
+                        "workflow_instance_id": "wf-1",
+                        "timestamp": "2026-01-01T00:00:01+00:00",
+                    },
+                },
+                {
+                    "id": "3",
+                    "document": "wf1-anticorrelated",
+                    "similarity": 0.95,  # dot = -0.05 -> distance = 1.05 > 0.5 (filter out)
+                    "metadata": {
+                        "role": "user",
+                        "user_message": "wf1-anticorrelated",
+                        "workflow_instance_id": "wf-1",
+                        "timestamp": "2026-01-01T00:00:02+00:00",
+                    },
+                },
             ]
 
     store = _PostgresStyleStore()
