@@ -20,7 +20,20 @@ import inspect
 import json
 import threading
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeAlias,
+    Union,
+)
 from os import getenv
 from dapr_agents.tool.utils.function_calling import sanitize_openai_tool_name
 import dapr.ext.workflow as wf
@@ -102,6 +115,8 @@ from dapr_agents.types import (
     UserMessage,
     ToolMessage,
     AssistantMessage,
+    WorkflowRunStart,
+    WorkflowStateConflictError,
 )
 from dapr_agents.types.streaming import (
     STREAM_SCHEMA_VERSION,
@@ -109,6 +124,7 @@ from dapr_agents.types.streaming import (
     StreamChunkType,
 )
 from dapr_agents.types.tools import ToolExecutionRecord, ToolExecutionStatus
+from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.utils.serialization import serialize_tool_result
 from dapr_agents.workflow.decorators import message_router, workflow_entry
 from dapr_agents.workflow.utils.grpc import apply_grpc_options
@@ -249,6 +265,8 @@ BUILTIN_TOOL_FACTORIES: Dict[str, Callable[[Any], Any]] = {
     ),
 }
 
+_DispatchKind: TypeAlias = Literal["activity", "workflow", "agent_workflow"]
+
 _STREAMING_ALPHA_WARNED = False
 
 
@@ -309,6 +327,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         configuration: Optional[RuntimeSubscriptionConfig] = None,
         hooks: Optional[Hooks] = None,
         mcp: Optional[AgentMCPConfig] = None,
+        tool_call_headers: Optional[
+            Callable[[WorkflowRunStart], Mapping[str, str]]
+        ] = None,
     ) -> None:
         """
         Initialize behavior, infrastructure, and workflow runtime.
@@ -331,6 +352,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             execution: Execution dials for the agent run.
 
             memory: Enable long-term conversation memory storage; defaults to false.
+                Set ``AgentMemoryConfig(summarize_on_completion=False)`` to skip
+                the end-of-run conversation summary (an extra LLM call) while
+                keeping memory configured.
             llm: Chat client; defaults to `get_default_llm()`. Mutually
                 exclusive with ``executor``.
             executor: Stateful agent runtime that is mutually exclusive with ``llm``.
@@ -355,6 +379,20 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 (default), all MCPServer resources found in the sidecar metadata
                 are connected with default timeouts.  Pass
                 ``AgentMCPConfig(enabled=False)`` to disable auto-discovery.
+            tool_call_headers: Optional callable deriving HTTP headers for a
+                run's tool calls from its start event (``WorkflowRunStart``:
+                instance and execution IDs, tags). When set, every
+                ``run_tool`` activity is scheduled with the run's own history
+                propagated to it (``PropagationScope.OWN_HISTORY``), the
+                callable runs inside the activity, and the headers it returns
+                are added to every HTTP request the tool call makes through
+                ``MCPClient`` (SSE or streamable HTTP), ``DaprHTTPClient`` or
+                ``dapr_agents.tool.get_tool_call_headers()``. Return an empty
+                mapping to send none. Tools that run as workflows (MCPServer
+                auto-discovery, agents as tools) and executor runs are not
+                covered. Propagation sends the run's history so far with each
+                tool call, so leave this unset unless a tool needs it. Header
+                values are never logged.
         """
         # Mark orchestrators to filtered out when other orchestrators query for available agents
         if execution and execution.orchestration_mode:
@@ -420,6 +458,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         self._registered = False
         self._started = False
         self._hooks: Optional[Hooks] = hooks
+        self._tool_call_headers: Optional[
+            Callable[[WorkflowRunStart], Mapping[str, str]]
+        ] = tool_call_headers
         # Activation callbacks registered by extensions via add_activation().
         # The AgentRunner fires each one exactly once when this agent is first
         # hosted (serve/subscribe/register_routes/workflow/run). The window is
@@ -772,6 +813,14 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                         activity_meta: List[Dict[str, Any]] = []
                         generator_tools: List[Any] = []
                         generator_meta: List[Dict[str, Any]] = []
+                        sequential_dispatches: List[
+                            Tuple[
+                                _DispatchKind,
+                                Callable[[], Any],
+                                Dict[str, Any],
+                                Optional[Dict[str, Any]],
+                            ]
+                        ] = []
 
                         for idx, tc in enumerate(tool_calls):
                             fn_name = tc["function"]["name"]
@@ -895,15 +944,31 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                         ] = (  # kwarg name, not metadata key
                                             child_stream_ctx
                                         )
-                                    workflow_meta.append(
-                                        {
-                                            "order": idx,
-                                            "tool_call": tc,
-                                            "child_instance_id": child_instance_id,
-                                            "dispatch_time": ctx.current_utc_datetime.isoformat(),
-                                        }
-                                    )
-                                    workflow_tasks.append(tool_obj(**call_kwargs))
+                                    meta = {
+                                        "order": idx,
+                                        "tool_call": tc,
+                                        "child_instance_id": child_instance_id,
+                                    }
+                                    workflow_meta.append(meta)
+                                    if (
+                                        self.execution.tool_execution_mode
+                                        == ToolExecutionMode.SEQUENTIAL
+                                    ):
+                                        sequential_dispatches.append(
+                                            (
+                                                "agent_workflow",
+                                                lambda tool_obj=tool_obj, call_kwargs=call_kwargs: (
+                                                    tool_obj(**call_kwargs)
+                                                ),
+                                                meta,
+                                                None,
+                                            )
+                                        )
+                                    else:
+                                        meta["dispatch_time"] = (
+                                            ctx.current_utc_datetime.isoformat()
+                                        )
+                                        workflow_tasks.append(tool_obj(**call_kwargs))
                                 else:
                                     # Non-agent context-injected tool. Calling it
                                     # returns either a Dapr workflow Task or a
@@ -912,46 +977,71 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                     # must be driven inline with `yield from` and
                                     # cannot be scheduled into when_all, so route it
                                     # to a separate bucket.
-                                    produced = tool_obj(**call_kwargs)
-                                    if inspect.isgenerator(produced):
-                                        generator_meta.append(
-                                            {
-                                                "order": idx,
-                                                "tool_call": tc,
-                                                "dispatch_time": ctx.current_utc_datetime.isoformat(),
-                                            }
-                                        )
-                                        generator_tools.append(produced)
-                                    else:
-                                        workflow_meta.append(
-                                            {
-                                                "order": idx,
-                                                "tool_call": tc,
-                                                "dispatch_time": ctx.current_utc_datetime.isoformat(),
-                                            }
-                                        )
-                                        workflow_tasks.append(produced)
-                            # Invoke and execute regular tools.
-                            else:
-                                activity_tasks.append(
-                                    ctx.call_activity(
-                                        self._activity_name(self.run_tool),
-                                        input={
-                                            "tool_call": tc,
-                                            "instance_id": ctx.instance_id,
-                                            "time": ctx.current_utc_datetime.isoformat(),
-                                            "order": idx,
-                                        },
-                                        retry_policy=self._retry_policy,
-                                    )
-                                )
-                                activity_meta.append(
-                                    {
+                                    meta = {
                                         "order": idx,
                                         "tool_call": tc,
-                                        "dispatch_time": ctx.current_utc_datetime.isoformat(),
                                     }
-                                )
+                                    if (
+                                        self.execution.tool_execution_mode
+                                        == ToolExecutionMode.SEQUENTIAL
+                                    ):
+                                        sequential_dispatches.append(
+                                            (
+                                                "workflow",
+                                                lambda tool_obj=tool_obj, call_kwargs=call_kwargs: (
+                                                    tool_obj(**call_kwargs)
+                                                ),
+                                                meta,
+                                                None,
+                                            )
+                                        )
+                                    else:
+                                        meta["dispatch_time"] = (
+                                            ctx.current_utc_datetime.isoformat()
+                                        )
+                                        produced = tool_obj(**call_kwargs)
+                                        if inspect.isgenerator(produced):
+                                            generator_meta.append(meta)
+                                            generator_tools.append(produced)
+                                        else:
+                                            workflow_meta.append(meta)
+                                            workflow_tasks.append(produced)
+                            # Invoke and execute regular tools.
+                            else:
+                                meta = {
+                                    "order": idx,
+                                    "tool_call": tc,
+                                }
+                                activity_meta.append(meta)
+                                activity_input = {
+                                    "tool_call": tc,
+                                    "instance_id": ctx.instance_id,
+                                    "order": idx,
+                                }
+                                if (
+                                    self.execution.tool_execution_mode
+                                    == ToolExecutionMode.SEQUENTIAL
+                                ):
+                                    sequential_dispatches.append(
+                                        (
+                                            "activity",
+                                            lambda activity_input=activity_input: (
+                                                self._schedule_run_tool(
+                                                    ctx, activity_input
+                                                )
+                                            ),
+                                            meta,
+                                            activity_input,
+                                        )
+                                    )
+                                else:
+                                    meta["dispatch_time"] = (
+                                        ctx.current_utc_datetime.isoformat()
+                                    )
+                                    activity_input["time"] = meta["dispatch_time"]
+                                    activity_tasks.append(
+                                        self._schedule_run_tool(ctx, activity_input)
+                                    )
 
                         all_tasks = workflow_tasks + activity_tasks
 
@@ -989,17 +1079,45 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                 retry_policy=self._retry_policy,
                             )
 
-                        if not all_tasks:
-                            results: List[Any] = []
-                        elif (
+                        if (
                             self.execution.tool_execution_mode
                             == ToolExecutionMode.SEQUENTIAL
                         ):
                             results: List[Any] = []
-                            for task in all_tasks:
-                                results.append((yield task))
+                            for (
+                                dispatch_kind,
+                                dispatch,
+                                meta,
+                                activity_input,
+                            ) in sequential_dispatches:
+                                dispatch_time = ctx.current_utc_datetime.isoformat()
+                                meta["dispatch_time"] = dispatch_time
+                                if activity_input is not None:
+                                    activity_input["time"] = dispatch_time
+                                task = dispatch()
+                                if inspect.isgenerator(task):
+                                    if dispatch_kind == "workflow":
+                                        generator_meta.append(meta)
+                                    result = yield from task
+                                else:
+                                    if dispatch_kind == "workflow":
+                                        workflow_meta.append(meta)
+                                    result = yield task
+
+                                if dispatch_kind == "activity":
+                                    ordered[meta["order"]] = result
+                                else:
+                                    tc = meta["tool_call"]
+                                    ordered[meta["order"]] = ToolMessage(
+                                        content=serialize_tool_result(result),
+                                        role="tool",
+                                        name=tc["function"]["name"],
+                                        tool_call_id=tc["id"],
+                                    ).model_dump()
+                        elif not all_tasks:
+                            results = []
                         else:
-                            results: List[Any] = yield wf.when_all(all_tasks)
+                            results = yield wf.when_all(all_tasks)
 
                         if stream_ctx and child_agent_dispatches:
                             yield ctx.call_activity(
@@ -1149,7 +1267,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 retry_policy=self._retry_policy,
             )
 
-        if self.memory is not None:
+        if self.memory is not None and self._memory.summarize_on_completion:
             yield ctx.call_activity(
                 self._activity_name(self.summarize),
                 input={},
@@ -1193,6 +1311,39 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             ) from _workflow_exc
 
         return final_message
+
+    def _schedule_run_tool(
+        self, ctx: wf.DaprWorkflowContext, activity_input: Dict[str, Any]
+    ) -> Any:
+        """
+        Schedule one ``run_tool`` activity.
+
+        With ``tool_call_headers`` set, the run's own history is propagated to
+        the activity so it can read the start event the headers come from.
+        Propagation does not change which activities run or their order, so
+        turning it on or off is replay-safe.
+
+        Args:
+            ctx: The workflow context.
+            activity_input: The activity's input.
+
+        Returns:
+            The scheduled activity task.
+        """
+        if self._tool_call_headers is None:
+            return ctx.call_activity(
+                self._activity_name(self.run_tool),
+                input=activity_input,
+                retry_policy=self._retry_policy,
+            )
+        # OWN_HISTORY, although only the start event is needed: a scope that
+        # carries the start event alone is not in the SDK yet.
+        return ctx.call_activity(
+            self._activity_name(self.run_tool),
+            input=activity_input,
+            retry_policy=self._retry_policy,
+            propagation=wf.PropagationScope.OWN_HISTORY,
+        )
 
     # human-in-the-loop helpers
     def _request_approval(
@@ -3027,7 +3178,11 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             )
 
         async def _execute_tool() -> Any:
-            return await self.tool_executor.run_tool(fn_name, **args)
+            # Set inside the coroutine, so the tool call's own task sees the
+            # headers however _run_asyncio_task runs it. A failure deriving
+            # them fails this tool call like any other tool error.
+            with with_tool_call_headers(self._run_tool_headers(ctx)):
+                return await self.tool_executor.run_tool(fn_name, **args)
 
         try:
             result = self._run_asyncio_task(_execute_tool())
@@ -3055,6 +3210,44 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         # Print the tool result for visibility
         self.text_formatter.print_message(tool_result)
         return tool_result.model_dump()
+
+    def _run_tool_headers(self, ctx: wf.WorkflowActivityContext) -> Dict[str, str]:
+        """
+        Derive the HTTP headers for the tool call of one ``run_tool`` activity.
+
+        Args:
+            ctx: The ``run_tool`` activity's context.
+
+        Returns:
+            What ``tool_call_headers`` returns for the run's start event.
+            Empty when the option is not set, or when the run propagated no
+            start event to the activity (a sidecar without history
+            propagation, or an activity scheduled before the option was set).
+
+        Raises:
+            TypeError: If ``tool_call_headers`` returns a name or value that
+                is not a string.
+        """
+        if self._tool_call_headers is None:
+            return {}
+        start = WorkflowRunStart.from_activity(ctx)
+        if start is None:
+            logger.warning(
+                f"tool_call_headers is set but run {ctx.workflow_id} propagated "
+                "no start event to its run_tool activity; calling the tool "
+                "without headers"
+            )
+            return {}
+        headers = dict(self._tool_call_headers(start))
+        for name, value in headers.items():
+            # Checked here so a bad value never reaches a client, where an
+            # error message could echo it.
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise TypeError(
+                    "tool_call_headers must return string header names and "
+                    f"values; header {name!r} is not a string with a string value"
+                )
+        return headers
 
     def save_tool_results(
         self, ctx: wf.WorkflowActivityContext, payload: Dict[str, Any]
@@ -3540,15 +3733,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             data = event_data or {}
             req_id = data.get("request_id")
             if req_id:
-                if event_type_raw == "user_input_requested":
-                    entry.pending_inputs[req_id] = dict(data)
-                    self.save_state(instance_id, entry=entry)
-                elif event_type_raw in (
-                    "user_input_received",
-                    "user_input_timed_out",
-                ):
-                    if entry.pending_inputs.pop(req_id, None) is not None:
-                        self.save_state(instance_id, entry=entry)
+                self._save_pending_input(instance_id, entry, event_type_raw, data)
 
         emitter = self._build_stream_emitter(
             stream_ctx=stream_ctx,
@@ -3563,6 +3748,50 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             emitter.emit_event(event_type, event_data=event_data)
         finally:
             emitter.close()
+
+    def _save_pending_input(
+        self,
+        instance_id: str,
+        entry: Any,
+        event_type_raw: str,
+        data: Dict[str, Any],
+    ) -> None:
+        """Record or clear one ask_user prompt in ``entry.pending_inputs``.
+
+        ask_user schedules ``publish_stream_event`` without a retry policy, and
+        the chunk it emits must still go out, so a save conflict is handled
+        here: the change is re-applied once to a freshly read entry. If that
+        save conflicts too, the bookkeeping is skipped with a warning rather
+        than overwriting the newer state or failing the activity.
+        """
+        req_id = data["request_id"]
+        for attempt in (1, 2):
+            if event_type_raw == "user_input_requested":
+                entry.pending_inputs[req_id] = dict(data)
+            elif event_type_raw in ("user_input_received", "user_input_timed_out"):
+                if entry.pending_inputs.pop(req_id, None) is None:
+                    return
+            else:
+                return
+            try:
+                self.save_state(instance_id, entry=entry)
+                return
+            except WorkflowStateConflictError:
+                if attempt == 2:
+                    logger.warning(
+                        "publish_stream_event: pending input %s for %s not "
+                        "persisted after repeated state conflicts",
+                        req_id,
+                        instance_id,
+                    )
+                    return
+            try:
+                entry = self._infra.get_state(instance_id)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "publish_stream_event: reload state failed for %s", instance_id
+                )
+                return
 
     def _publish_session_complete(
         self,
@@ -4127,6 +4356,28 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         wrapper.__name__ = name
         return wrapper
 
+    def _register_versions(
+        self,
+        runtime: wf.WorkflowRuntime,
+        name: str,
+        versions: Sequence[Tuple[str, Callable[..., Any]]],
+    ) -> None:
+        """
+        Register every version of one workflow under ``name``.
+
+        ``versions`` lists ``(version_name, method)`` pairs, oldest first. New
+        instances run the last one, and so do instances started before
+        versioning; any other instance keeps the version it started on. See
+        "Changing workflow code" in ``docs/development/README.md``.
+        """
+        for i, (version, method) in enumerate(versions):
+            runtime.register_versioned_workflow(
+                self._named(method, name),
+                name=name,
+                version_name=version,
+                is_latest=i == len(versions) - 1,
+            )
+
     def _activity_name(self, method: Union[str, Callable[..., Any]]) -> str:
         """
         Return the agent-scoped registered name of an activity.
@@ -4217,12 +4468,12 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             runtime: The Dapr workflow runtime to register with.
         """
         # Primary entry point — unique per agent
-        runtime.register_workflow(
-            self._named(self.agent_workflow, self.agent_workflow_name)
+        self._register_versions(
+            runtime, self.agent_workflow_name, (("v1", self.agent_workflow),)
         )
         if self.broadcast_topic_name:
-            runtime.register_workflow(
-                self._named(self.on_broadcast, self.broadcast_workflow_name)
+            self._register_versions(
+                runtime, self.broadcast_workflow_name, (("v1", self.on_broadcast),)
             )
 
         # Standard agent activities, all scoped per agent
@@ -4233,11 +4484,10 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
 
         # Internal orchestration workflow and activities
         if self._orchestration_strategy:
-            runtime.register_workflow(
-                self._named(
-                    self.orchestration_workflow,
-                    orchestration_workflow_id(self.name, infra=self._infra),
-                )
+            self._register_versions(
+                runtime,
+                orchestration_workflow_id(self.name, infra=self._infra),
+                (("v1", self.orchestration_workflow),),
             )
 
             extras = (

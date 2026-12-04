@@ -61,25 +61,23 @@ uv sync --editable
 Sometimes you need to work with local changes from other Dapr repositories.
 
 ### Using Local Python Dapr Package Changes
-If you need to work with additional Python Dapr packages during local development,
-for example, those from [python-sdk](https://github.com/dapr/python-sdk) or [durabletask-python](https://github.com/dapr/durabletask-python),
-then you can follow the same steps above and then install your local versions.
-Adjust the paths as needed for your setup.
+If you need to work with local changes to the [python-sdk](https://github.com/dapr/python-sdk),
+follow the same steps above and then install your local version.
+Since 1.19 the workflow and FastAPI extensions ship inside the core `dapr` package as extras,
+and the durabletask client is vendored under `dapr/ext/workflow/_durabletask`, so one editable install covers all of them.
+Adjust the path as needed for your setup.
 
 ```bash
-uv pip install -e ../durabletask-python \
-   -e ../python-sdk \
-   -e ../python-sdk/ext/dapr-ext-fastapi \
-   -e ../python-sdk/ext/dapr-ext-workflow
+uv pip install -e "../python-sdk[fastapi,workflow]"
 ```
 
 You can also update `pyproject.toml` file to point to your local repo instead. For example, instead of:
 ```
-"durabletask-dapr=>0.2.0a15",
+"dapr[fastapi,workflow]>=1.19.0rc4,<1.20.0",
 ```
 You can use:
 ```
-"durabletask-dapr @ file:///Users/samcoyle/go/src/github.com/durabletask-python",
+"dapr[fastapi,workflow] @ file:///path/to/python-sdk",
 ```
 
 ### Using Local Dapr Runtime Changes
@@ -273,9 +271,9 @@ uv run mypy --config-file mypy.ini
 uv run ruff format && uv run flake8 dapr_agents tests ext --ignore=E501,F401,W503,E203,E704 && uv run mypy --config-file mypy.ini && uv run pytest tests -m "not integration" && DAPR_AGENTS_REQUIRE_DRASI=1 uv run pytest ext -m "not integration"
 ```
 
-## Pre-Push Hooks
+## Git Hooks
 
-This project uses pre-commit hooks to automatically run quality checks before pushing code to GitHub. These hooks catch issues in ~10 seconds instead of waiting 5-10 minutes for CI.
+This project uses the pre-commit framework to run fast quality checks before committing and unit tests before pushing code to GitHub.
 
 ### Installation
 
@@ -288,36 +286,45 @@ This project uses pre-commit hooks to automatically run quality checks before pu
 
 2. Install the git hooks:
    ```bash
-   pre-commit install --hook-type pre-push
+   pre-commit install --hook-type pre-commit --hook-type pre-push
    ```
 
-3. (Optional) Run manually on all files to verify setup:
+3. (Optional) Run both stages manually on all files to verify setup:
    ```bash
+   pre-commit run --all-files --hook-stage pre-commit
    pre-commit run --all-files --hook-stage pre-push
    ```
 
 ### What Gets Checked
 
-When you run `git push`, the following checks run automatically:
+When you run `git commit`, the following checks run automatically:
 
 1. **File hygiene** - Trailing whitespace, end-of-file fixes
 2. **YAML validation** - Check component config files
 3. **Code formatting** - Ruff auto-formats code
 4. **Linting** - Flake8 checks for code issues
 5. **Type checking** - MyPy validates types
-6. **Unit tests** - Pytest runs ~256 unit tests (excluding integration tests)
+
+When you run `git push`, the following checks run automatically:
+
+1. **Formatting verification** - Ruff checks formatting without changing files
+2. **Core unit tests** - Pytest runs tests in `tests/`, excluding integration tests
+3. **Drasi extension tests** - Pytest runs tests in `ext/` in a separate session, excluding integration tests
 
 These checks mirror the CI/CD pipeline, catching issues before they reach GitHub.
 
 ### Running Hooks Manually
 
 ```bash
+# Run all pre-commit hooks without committing
+pre-commit run --all-files --hook-stage pre-commit
+
 # Run all pre-push hooks without pushing
 pre-commit run --all-files --hook-stage pre-push
 # Or use the Makefile shortcut
 make hooks-run
 
-# Run all hooks PLUS integration tests (comprehensive check, slower)
+# Run pre-push hooks PLUS integration tests (slower)
 make hooks-run-all
 
 # Run individual checks (same commands as before)
@@ -348,14 +355,13 @@ git push --no-verify
 - Fix failing tests before pushing
 
 **"First run is slow"**
-- First-time execution downloads pre-commit repositories (~30s)
-- Subsequent runs are cached and fast (~10s)
+- First-time execution downloads and prepares pre-commit hook environments
+- Subsequent runs reuse cached hook environments, but still run the configured checks
 
 **Performance**
-- Expected runtime: 8-12 seconds (pre-push hooks only)
-- Expected runtime: 2-5 minutes (with `make hooks-run-all` including integration tests)
-- Only checks staged files where possible
-- Integration tests NOT included in pre-push hooks (too slow - use `make hooks-run-all` for comprehensive local check)
+- Runtime depends on the environment and test suite; pre-push hooks run both unit-test suites
+- `make hooks-run-all` also runs integration tests and requires their prerequisites
+- Python formatting, linting, type checking, and tests run across their configured paths rather than only staged files
 
 ## Development Workflow
 
@@ -420,6 +426,49 @@ Mental model:
 - Think “config vs data”:
   - Config you wire at construction time → dataclasses.
   - Data the system processes/persists at runtime → Pydantic.
+
+### Changing workflow code
+A workflow is replayed from its history every time it makes progress, and an instance can live
+across upgrades (an approval can wait for days). If a change makes the code schedule different
+activities, timers or child workflows, or schedule them in a different order, runs that started
+on the old code fail to replay after the upgrade.
+
+The agents' workflows (`agent_workflow`, `orchestration_workflow`, `on_broadcast`) are
+registered as named versions in `DurableAgent.register_workflows`. Each instance replays on the
+version it started on; new instances run the latest. Instances started before versioning was
+introduced carry no version and run the latest one. Versioning needs Dapr runtime 1.17 or later;
+older runtimes do not record the version, so every instance runs the latest.
+
+- **Small change: a patch.** Branch on a unique id. New instances take the new path, replaying
+  instances that never saw the patch take the old one:
+
+  ```python
+  if ctx.is_patched("skip-initial-entry"):
+      ...  # new code
+  else:
+      ...  # the code as it was
+  ```
+
+  Never reuse an id, and never remove, rename or reorder a patch while instances that may have
+  evaluated it can still run.
+- **Larger change: a new version.** Add the new body as its own method, without the
+  original's decorators. The runner and the pub/sub routes start the workflow by name, so new
+  runs get the latest version; a second `@workflow_entry` breaks the runner's entry lookup, and
+  a second `@message_router` adds a duplicate subscription. Append it to the versions in
+  `register_workflows`, for example
+  `(("v1", self.agent_workflow), ("v2", self.agent_workflow_v2))`. Keep v1, and the activity
+  behaviour it relies on, until its instances are gone. Instances started before versioning was
+  introduced carry no version, so they would replay on v2: use a patch until they have finished.
+- **Activities are not versioned.** Replay checks an activity's name and position, not its
+  input, and an activity scheduled by old code that runs after an upgrade receives the old
+  input. Change inputs additively (new optional fields), and keep a removed activity registered
+  while old instances may still schedule it.
+- **Removing a version or a patch.** Only once `dapr workflow list` shows no instance started
+  before it. During a rolling upgrade, a new instance can stall on a replica that still runs the
+  old code; it continues once the rollout finishes.
+
+See [Workflow versioning](https://docs.dapr.io/developing-applications/building-blocks/workflow/workflow-versioning/)
+in the Dapr docs.
 
 
 ### Using the env-template resolver
