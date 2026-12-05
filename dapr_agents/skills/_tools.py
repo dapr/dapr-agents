@@ -109,13 +109,16 @@ def build_skill_tools() -> tuple[AgentTool, AgentTool]:
     return (
         AgentTool(
             name=LOAD_SKILL_TOOL_NAME,
-            description="Activate a skill and return its instructions and resources.",
+            description=(
+                "Activate an available skill and return its instructions and "
+                "available resource paths."
+            ),
             args_model=LoadSkillArguments,
             func=_skill_tool_placeholder,
         ),
         AgentTool(
             name=READ_SKILL_RESOURCE_TOOL_NAME,
-            description="Read a UTF-8 text resource from an activated skill.",
+            description="Read the UTF-8 text content of a resource from an activated skill.",
             args_model=ReadSkillResourceArguments,
             func=_skill_tool_placeholder,
         ),
