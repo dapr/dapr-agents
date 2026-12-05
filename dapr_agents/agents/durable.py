@@ -3412,8 +3412,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         ):
             args = args["kwargs"]
 
-        # Route skill tools through the skill runtime to preserve activation checks,
-        # resource budgets, durable-history fallback, and deterministic operation keys.
+        # Route skill tools through the skill runtime to preserve durable activation,
+        # resource budgets, and deterministic operation keys.
         if self._skill_runtime is not None and self._skill_runtime.is_skill_tool(
             fn_name
         ):
@@ -3424,8 +3424,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             except (TypeError, ValueError):
                 turn = 0
                 order = 0
-            entry = self._infra.get_state(instance_id)
-            history = getattr(entry, "messages", None) if entry is not None else None
             tool_result_dict = self._run_asyncio_task(
                 self._skill_runtime.execute_tool(
                     instance_id=instance_id,
@@ -3433,7 +3431,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                     args=args,
                     tool_call=tool_call,
                     catalog=payload.get("skill_catalog") or [],
-                    history=history,
                     operation_key=payload.get("skill_operation_key"),
                     turn=turn,
                     order=order,

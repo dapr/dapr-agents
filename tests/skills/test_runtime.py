@@ -13,7 +13,6 @@
 
 import asyncio
 from concurrent.futures import Future
-from types import SimpleNamespace
 from typing import Any, Sequence
 
 import pytest
@@ -390,6 +389,18 @@ async def test_mixed_catalog_duplicate_names_fail_closed(skill: Skill) -> None:
 
 
 @pytest.mark.asyncio
+async def test_duplicate_direct_catalog_entries_fail_closed(skill: Skill) -> None:
+    """A corrupted direct catalog cannot introduce duplicate skill names."""
+    adapter = SkillRuntimeAdapter([skill])
+
+    # Simulate corrupted internal metadata before catalog discovery.
+    adapter._direct_catalog.append(adapter._direct_catalog[0])
+
+    with pytest.raises(SkillCatalogError):
+        await adapter.discover_catalog()
+
+
+@pytest.mark.asyncio
 async def test_source_can_return_multiple_skill_metadata(skill: Skill) -> None:
     first = skill.model_copy(update={"name": "first-skill"})
     second = skill.model_copy(update={"name": "second-skill"})
@@ -520,6 +531,39 @@ async def test_resource_read_requires_activation_and_returns_utf8_text(
 
 
 @pytest.mark.asyncio
+async def test_resource_cache_hit_and_discard_update_local_byte_count(
+    skill: Skill,
+) -> None:
+    """Cache hits avoid source I/O and discarding a result releases local bytes."""
+    adapter = SkillRuntimeAdapter([skill])
+    catalog = await adapter.discover_catalog()
+    await adapter.load("run-1", skill.name, catalog)
+
+    # The first read populates the process-local cache and byte counter.
+    first = await adapter.read_resource(
+        "run-1", skill.name, "references/checklist.md", catalog
+    )
+    second = await adapter.read_resource(
+        "run-1", skill.name, "references/checklist.md", catalog
+    )
+
+    # The second read is served from that cache rather than the source.
+    assert second == first
+    assert adapter._run_cache("run-1").resource_bytes_used == len(
+        "# Checklist".encode("utf-8")
+    )
+
+    adapter._discard_cached_resource("run-1", skill.name, "references/checklist.md")
+
+    run_cache = adapter._run_cache("run-1")
+    # Discarding the provisional cache entry releases only local byte usage.
+    assert not adapter.has_resource_result(
+        "run-1", skill.name, "references/checklist.md"
+    )
+    assert run_cache.resource_bytes_used == 0
+
+
+@pytest.mark.asyncio
 async def test_resource_read_allows_lazy_source_without_resource_inventory(
     skill: Skill,
 ) -> None:
@@ -535,76 +579,6 @@ async def test_resource_read_allows_lazy_source_without_resource_inventory(
 
     assert result.content == "# Checklist"
     assert source.read_calls == 1
-
-
-@pytest.mark.asyncio
-async def test_history_resource_result_cannot_bypass_activation(skill: Skill) -> None:
-    """Historical resource output cannot authorize a read for an inactive skill."""
-    adapter = SkillRuntimeAdapter([skill])
-    catalog = await adapter.discover_catalog()
-    history = [
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": ReadSkillResourceResult(
-                name=skill.name,
-                path="references/checklist.md",
-                media_type="text/markdown",
-                content="# History",
-            ).model_dump_json(),
-        }
-    ]
-
-    with pytest.raises(SkillAccessError):
-        await adapter.read_resource(
-            "run-1", skill.name, "references/checklist.md", catalog, history
-        )
-
-
-@pytest.mark.asyncio
-async def test_history_resource_results_enforce_run_budget(skill: Skill) -> None:
-    """Rehydrated historical resources still count against the per-run byte budget."""
-    resources = {
-        f"reference-{index}.txt": SkillResource(
-            path=f"reference-{index}.txt",
-            content=b"x" * MAX_RESOURCE_BYTES,
-            media_type="text/plain",
-        )
-        for index in range((MAX_RUN_RESOURCE_BYTES // MAX_RESOURCE_BYTES) + 1)
-    }
-    large_skill = Skill(
-        name="history-budget-skill",
-        description="History budget.",
-        instructions="Use history.",
-        resources=resources,
-    )
-    adapter = SkillRuntimeAdapter([large_skill])
-    catalog = await adapter.discover_catalog()
-    loaded = await adapter.load("run-1", large_skill.name, catalog)
-    history = [
-        {
-            "role": "tool",
-            "name": "load_skill",
-            "content": loaded.model_dump_json(),
-        },
-        *[
-            {
-                "role": "tool",
-                "name": "read_skill_resource",
-                "content": ReadSkillResourceResult(
-                    name=large_skill.name,
-                    path=resource.path,
-                    media_type=resource.media_type,
-                    content="x" * MAX_RESOURCE_BYTES,
-                ).model_dump_json(),
-            }
-            for resource in resources.values()
-        ],
-    ]
-
-    restored = SkillRuntimeAdapter([large_skill])
-    with pytest.raises(SkillSizeLimitError):
-        await restored.load("run-1", large_skill.name, catalog, history)
 
 
 @pytest.mark.asyncio
@@ -676,41 +650,6 @@ async def test_utf8_resource_with_unknown_extension_is_model_readable(
     )
 
     assert result.content == "plain UTF-8 text"
-
-
-@pytest.mark.asyncio
-async def test_history_fallback_reconstructs_results_without_source_calls(
-    skill: Skill,
-) -> None:
-    """Valid historical tool results restore caches without contacting the source."""
-    source = InMemorySource(skill)
-    adapter = SkillRuntimeAdapter([source])
-    catalog = await adapter.discover_catalog()
-    loaded = await adapter.load("run-1", skill.name, catalog)
-    resource = await adapter.read_resource(
-        "run-1", skill.name, "references/checklist.md", catalog
-    )
-    history = [
-        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": resource.model_dump_json(),
-        },
-    ]
-
-    source.load_calls = 0
-    source.read_calls = 0
-    restored = SkillRuntimeAdapter([source])
-    restored_loaded = await restored.load("run-1", skill.name, catalog, history)
-    restored_resource = await restored.read_resource(
-        "run-1", skill.name, "references/checklist.md", catalog, history
-    )
-
-    assert restored_loaded == loaded
-    assert restored_resource == resource
-    assert source.load_calls == 0
-    assert source.read_calls == 0
 
 
 @pytest.mark.asyncio
@@ -874,7 +813,7 @@ async def test_catalog_provenance_errors_reject_missing_or_legacy_indexes(
     await adapter.discover_catalog()
 
     with pytest.raises(SkillNotFoundError):
-        await adapter.load("run-1", skill.name, [], [])
+        await adapter.load("run-1", skill.name, [])
     with pytest.raises(SkillCatalogError):
         await adapter.load(
             "run-1", skill.name, [{"name": skill.name, "_source_id": "missing"}]
@@ -1170,211 +1109,3 @@ async def test_concurrent_resource_reads_enforce_run_budget() -> None:
     )
     assert sum(isinstance(result, SkillSizeLimitError) for result in results) == 1
     assert source.read_calls == len(resources)
-
-
-@pytest.mark.asyncio
-async def test_history_rehydration_ignores_unrelated_messages() -> None:
-    cache = _RunCache()
-
-    SkillRuntimeAdapter._rehydrate_history_message(
-        cache, {"name": "unrelated_tool", "content": "{}"}
-    )
-
-    assert cache.skill_load_results == {}
-    assert cache.resource_read_results == {}
-
-
-@pytest.mark.asyncio
-async def test_history_reconstruction_accepts_objects_and_ignores_malformed() -> None:
-    """Only valid skill results rehydrate caches; malformed history is ignored."""
-    skill = Skill(
-        name="history-skill",
-        description="History.",
-        instructions="Use history.",
-        resources={
-            "reference.md": SkillResource(path="reference.md", content="history")
-        },
-    )
-    source = InMemorySource(skill)
-    adapter = SkillRuntimeAdapter([source])
-    catalog = await adapter.discover_catalog()
-    loaded = await adapter.load("run-1", skill.name, catalog)
-    resource = await adapter.read_resource("run-1", skill.name, "reference.md", catalog)
-    source.load_calls = 0
-    source.read_calls = 0
-    restored = SkillRuntimeAdapter([source])
-
-    history = [
-        SimpleNamespace(name="load_skill", content=loaded.model_dump_json()),
-        SimpleNamespace(name="read_skill_resource", content=resource.model_dump_json()),
-        {"name": "unknown_tool", "content": "{}"},
-        {"name": "load_skill", "content": None},
-        {"name": "read_skill_resource", "content": "not-json"},
-    ]
-
-    assert await restored.load("run-1", skill.name, catalog, history) == loaded
-    assert (
-        await restored.read_resource(
-            "run-1", skill.name, "reference.md", catalog, history
-        )
-        == resource
-    )
-    assert source.load_calls == 0
-    assert source.read_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_history_resource_not_listed_in_activation_is_rejected(
-    skill: Skill,
-) -> None:
-    """History cannot authorize a resource omitted from the activation result."""
-    source = InMemorySource(skill)
-    adapter = SkillRuntimeAdapter([source])
-    catalog = await adapter.discover_catalog()
-    loaded = LoadSkillResult(
-        name=skill.name,
-        instructions=skill.instructions,
-        available_resources=["other.md"],
-    )
-    history = [
-        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": ReadSkillResourceResult(
-                name=skill.name,
-                path="references/checklist.md",
-                media_type="text/markdown",
-                content="stale history",
-            ).model_dump_json(),
-        },
-    ]
-
-    restored = SkillRuntimeAdapter([source])
-    with pytest.raises(SkillNotFoundError):
-        await restored.read_resource(
-            "run-1", skill.name, "references/checklist.md", catalog, history
-        )
-
-    assert source.read_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_history_resource_over_max_size_is_rejected(skill: Skill) -> None:
-    """Replayed resource content remains subject to the individual byte limit."""
-    adapter = SkillRuntimeAdapter([skill])
-    catalog = await adapter.discover_catalog()
-    loaded = LoadSkillResult(
-        name=skill.name,
-        instructions=skill.instructions,
-        available_resources=["references/checklist.md"],
-    )
-    history = [
-        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": ReadSkillResourceResult(
-                name=skill.name,
-                path="references/checklist.md",
-                media_type="text/markdown",
-                content="x" * (MAX_RESOURCE_BYTES + 1),
-            ).model_dump_json(),
-        },
-    ]
-
-    with pytest.raises(SkillSizeLimitError):
-        await adapter.load("run-1", skill.name, catalog, history)
-
-
-@pytest.mark.asyncio
-async def test_history_reconstruction_keeps_same_paths_separate() -> None:
-    """History cache keys include skill names so equal paths remain isolated."""
-    first = Skill(
-        name="first-skill",
-        description="First.",
-        instructions="First instructions.",
-        resources={"reference.md": SkillResource(path="reference.md", content="first")},
-    )
-    second = Skill(
-        name="second-skill",
-        description="Second.",
-        instructions="Second instructions.",
-        resources={
-            "reference.md": SkillResource(path="reference.md", content="second")
-        },
-    )
-    adapter = SkillRuntimeAdapter([first, second])
-    catalog = await adapter.discover_catalog()
-    first_loaded = await adapter.load("run-1", first.name, catalog)
-    second_loaded = await adapter.load("run-1", second.name, catalog)
-    first_resource = await adapter.read_resource(
-        "run-1", first.name, "reference.md", catalog
-    )
-    history = [
-        {
-            "role": "tool",
-            "name": "load_skill",
-            "content": first_loaded.model_dump_json(),
-        },
-        {
-            "role": "tool",
-            "name": "load_skill",
-            "content": second_loaded.model_dump_json(),
-        },
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": first_resource.model_dump_json(),
-        },
-    ]
-
-    restored = SkillRuntimeAdapter([first, second])
-    await restored.load("run-1", first.name, catalog, history)
-    await restored.load("run-1", second.name, catalog, history)
-    second_resource = await restored.read_resource(
-        "run-1", second.name, "reference.md", catalog, history
-    )
-
-    assert second_resource.content == "second"
-
-
-@pytest.mark.asyncio
-async def test_duplicate_history_reads_count_once_toward_budget() -> None:
-    """Repeated historical reads of one resource consume the run budget only once."""
-    resources = {
-        f"reference-{index}.txt": SkillResource(
-            path=f"reference-{index}.txt",
-            content=b"x" * MAX_RESOURCE_BYTES,
-            media_type="text/plain",
-        )
-        for index in range(4)
-    }
-    skill = Skill(
-        name="budget-skill",
-        description="Budget.",
-        instructions="Use resources.",
-        resources=resources,
-    )
-    adapter = SkillRuntimeAdapter([skill])
-    catalog = await adapter.discover_catalog()
-    loaded = await adapter.load("run-1", skill.name, catalog)
-    first = await adapter.read_resource("run-1", skill.name, "reference-0.txt", catalog)
-    history = [
-        {"role": "tool", "name": "load_skill", "content": loaded.model_dump_json()},
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": first.model_dump_json(),
-        },
-        {
-            "role": "tool",
-            "name": "read_skill_resource",
-            "content": first.model_dump_json(),
-        },
-    ]
-
-    restored = SkillRuntimeAdapter([skill])
-    await restored.load("run-1", skill.name, catalog, history)
-    for path in resources:
-        await restored.read_resource("run-1", skill.name, path, catalog, history)

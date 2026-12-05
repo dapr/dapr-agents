@@ -11,6 +11,7 @@
 # limitations under the License.
 #
 
+import asyncio
 import json
 import threading
 from typing import Any, Sequence
@@ -22,6 +23,7 @@ from dapr_agents.skills import (
     Skill,
     SkillAccessError,
     SkillCatalogError,
+    SkillMalformedError,
     SkillMetadata,
     SkillResource,
     SkillTransientAccessError,
@@ -168,6 +170,195 @@ def _tool_call(name: str, arguments: dict[str, str], call_id: str) -> dict[str, 
     }
 
 
+def _valid_run_state() -> dict[str, Any]:
+    # The operation and resource indexes must agree so validation can detect
+    # partial or contradictory durable updates.
+    resource_key = "incident-investigation:references/checklist.md"
+    return {
+        "version": 1,
+        "activations": {
+            "incident-investigation": {
+                "name": "incident-investigation",
+                "instructions": "Follow the procedure.",
+                "available_resources": ["references/checklist.md"],
+            }
+        },
+        "operation_reservations": {
+            "operation-1": {"resource_key": resource_key, "size": 10}
+        },
+        "resource_reservations": {
+            resource_key: {"size": 10, "operation_keys": ["operation-1"]}
+        },
+        "resource_bytes_used": 10,
+    }
+
+
+def test_skill_state_store_run_state_key_and_round_trip() -> None:
+    """Stores and reloads run state while registering it for cleanup."""
+    state_store, fake_store = make_state_store()
+    store = SkillStateStore("SkillsAgent", state_store)
+    instance_id = "run-1"
+
+    assert store.run_state_key(instance_id) == (
+        "dapr-agents-skills:SkillsAgent:run-state:run-1"
+    )
+    store.save_run_state(instance_id, _valid_run_state())
+
+    assert store.load_run_state(instance_id) == _valid_run_state()
+    assert store.run_state_key(instance_id) in fake_store.data
+
+    # Dedicated run-state records are indexed so workflow cleanup can find them.
+    cleanup = store.load(store.cleanup_index_key(instance_id))
+    assert cleanup == {"keys": [store.run_state_key(instance_id)]}
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda value: value.update({"version": 2}),
+        lambda value: value["activations"]["incident-investigation"].update(
+            {"name": "other-skill"}
+        ),
+        lambda value: value["operation_reservations"].update(
+            {"": {"resource_key": "skill:path", "size": 1}}
+        ),
+        lambda value: value["operation_reservations"]["operation-1"].update(
+            {"size": -1}
+        ),
+        lambda value: value["resource_reservations"].update(
+            {
+                "skill:path": {
+                    "size": 1,
+                    "operation_keys": ["operation-1", "operation-1"],
+                }
+            }
+        ),
+        lambda value: value["activations"].update({"": {}}),
+        lambda value: value["activations"].update(
+            {"incident-investigation": {"name": "incident-investigation"}}
+        ),
+        lambda value: value["operation_reservations"].update(
+            {"operation-2": {"resource_key": "skill:path"}}
+        ),
+        lambda value: value["resource_reservations"].update(
+            {"": {"size": 1, "operation_keys": ["operation-2"]}}
+        ),
+        lambda value: value["resource_reservations"].update(
+            {"skill:path": {"size": 1}}
+        ),
+        lambda value: value["resource_reservations"].update(
+            {
+                "other:path": {
+                    "size": 1,
+                    "operation_keys": ["operation-1"],
+                }
+            }
+        ),
+        # Change the stored resource size without changing its operation entry.
+        lambda value: value["resource_reservations"].update(
+            {
+                "incident-investigation:references/checklist.md": {
+                    "size": 11,
+                    "operation_keys": ["operation-1"],
+                }
+            }
+        ),
+        lambda value: value.update({"resource_bytes_used": 9}),
+    ],
+)
+def test_skill_state_store_rejects_malformed_run_state(mutate: Any) -> None:
+    """Rejects run state with inconsistent version, indexes, or usage totals."""
+    state = _valid_run_state()
+    mutate(state)
+
+    with pytest.raises(SkillCatalogError):
+        SkillStateStore.validate_run_state(state)
+
+
+@pytest.mark.parametrize("value", [None, {"keys": "not-a-list"}])
+def test_skill_state_store_ignores_malformed_cleanup_index_keys(value: Any) -> None:
+    """Ignores malformed cleanup-index key collections during best-effort cleanup."""
+    # Cleanup should ignore malformed indexes rather than inventing keys to delete.
+    assert SkillStateStore._cleanup_index_keys(value) == set()
+
+
+def test_skill_state_store_rejects_empty_persisted_run_state() -> None:
+    """Rejects an existing but empty persisted run-state record."""
+    state_store, fake_store = make_state_store()
+    store = SkillStateStore("SkillsAgent", state_store)
+    fake_store.seed(store.run_state_key("run-1"), {})
+
+    with pytest.raises(SkillCatalogError):
+        store.load_run_state("run-1")
+
+
+def test_skill_state_store_rejects_non_mapping_update_state() -> None:
+    """Rejects a non-mapping record before applying a state mutation."""
+    # Bypass StateStoreService's JSON shape validation to exercise this store's
+    # own fail-closed checks for a malformed persisted record.
+    state_store = Mock()
+    state_store.load_with_etag.return_value = (["not-a-mapping"], "1")
+    store = SkillStateStore("SkillsAgent", state_store)
+
+    with pytest.raises(SkillCatalogError):
+        store.update_run_state("run-1", lambda state: None)
+    with pytest.raises(SkillCatalogError):
+        store.load_run_state("run-1")
+
+
+def test_skill_state_store_update_retries_etag_conflicts() -> None:
+    """Retries a run-state mutation after a conditional-write conflict."""
+    state_store, fake_store = make_state_store()
+    store = SkillStateStore("SkillsAgent", state_store)
+    store.save_run_state("run-1", _valid_run_state())
+    # Force the first conditional write to lose an ETag race.
+    fake_store.conflicts_to_inject = 1
+
+    updated = store.update_run_state(
+        "run-1",
+        lambda state: state["activations"].update(
+            {
+                "second-skill": {
+                    "name": "second-skill",
+                    "instructions": "More instructions.",
+                    "available_resources": [],
+                }
+            }
+        ),
+    )
+
+    assert "second-skill" in updated["activations"]
+    assert store.load_run_state("run-1") == updated
+
+
+def test_skill_state_store_update_raises_after_etag_conflicts_are_exhausted() -> None:
+    """Surfaces a persistent ETag conflict after bounded retries."""
+    state_store, fake_store = make_state_store()
+    store = SkillStateStore("SkillsAgent", state_store)
+    store.save_run_state("run-1", _valid_run_state())
+    # Exhaust the bounded retry budget to verify the final conflict is surfaced.
+    fake_store.conflicts_to_inject = 5
+
+    with pytest.raises(StateStoreError):
+        store.update_run_state(
+            "run-1",
+            lambda state: state["activations"].update({}),
+        )
+
+
+def test_skill_state_store_update_rejects_invalid_mutation() -> None:
+    """Rejects mutations that produce invalid run-state usage totals."""
+    state_store, _ = make_state_store()
+    store = SkillStateStore("SkillsAgent", state_store)
+    store.save_run_state("run-1", _valid_run_state())
+
+    with pytest.raises(SkillCatalogError):
+        store.update_run_state(
+            "run-1",
+            lambda state: state.update({"resource_bytes_used": -1}),
+        )
+
+
 @pytest.mark.asyncio
 async def test_durable_runtime_reuses_persisted_catalog_snapshot(skill: Skill) -> None:
     """Catalog redelivery reuses the persisted snapshot instead of querying the source."""
@@ -183,6 +374,56 @@ async def test_durable_runtime_reuses_persisted_catalog_snapshot(skill: Skill) -
 
 
 @pytest.mark.asyncio
+async def test_durable_runtime_defensively_rejects_nonlist_cached_catalog(
+    skill: Skill,
+) -> None:
+    """Rejects an invalid cached catalog even if validation is bypassed."""
+    runtime, _, _ = make_runtime(skill)
+    runtime._state_store.load = Mock(return_value={"catalog": {}})  # type: ignore[method-assign]
+    runtime._state_store.validate_catalog = Mock()  # type: ignore[method-assign]
+
+    with pytest.raises(SkillCatalogError):
+        await runtime.discover_catalog("run-1")
+
+
+def test_durable_runtime_returns_none_for_missing_persisted_activation(
+    skill: Skill,
+) -> None:
+    """Treats a missing activation as unavailable instead of guessing its value."""
+    runtime, fake_store, _ = make_runtime(skill)
+    run_state_key = runtime._state_store.run_state_key("run-1")
+    fake_store.seed(run_state_key, runtime._state_store._empty_run_state())
+
+    # A valid run state can still have no activation for this particular skill.
+    assert runtime._load_activation("run-1", skill.name) is None
+
+
+def test_durable_runtime_tracks_distinct_operations_for_one_resource(
+    skill: Skill,
+) -> None:
+    """Stores one resource size while tracking each operation that used it."""
+    runtime, _, _ = make_runtime(skill)
+    size = len("# Checklist".encode("utf-8"))
+
+    runtime._reserve_resource(
+        "run-1", "operation-1", skill.name, "references/checklist.md", size
+    )
+    runtime._reserve_resource(
+        "run-1", "operation-2", skill.name, "references/checklist.md", size
+    )
+
+    state = runtime._state_store.load_run_state("run-1")
+    assert state is not None
+    resource_key = runtime._resource_key(skill.name, "references/checklist.md")
+    # The same bytes count once, even though two operations reference them.
+    assert state["resource_bytes_used"] == size
+    assert state["resource_reservations"][resource_key]["operation_keys"] == [
+        "operation-1",
+        "operation-2",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_durable_runtime_replays_persisted_tool_result(skill: Skill) -> None:
     """Tool redelivery returns the durable result without reloading the skill."""
     runtime, _, source = make_runtime(skill)
@@ -195,7 +436,6 @@ async def test_durable_runtime_replays_persisted_tool_result(skill: Skill) -> No
         args={"name": skill.name},
         tool_call=tool_call,
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=0,
@@ -207,7 +447,6 @@ async def test_durable_runtime_replays_persisted_tool_result(skill: Skill) -> No
         args={"name": skill.name},
         tool_call=tool_call,
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=0,
@@ -239,7 +478,6 @@ async def test_durable_runtime_ignores_malformed_cached_tool_result(
         args={"name": skill.name},
         tool_call=tool_call,
         catalog=catalog,
-        history=None,
         operation_key=operation_key,
         turn=1,
         order=0,
@@ -265,7 +503,6 @@ async def test_durable_runtime_propagates_transient_tool_failures(
             args={"name": skill.name},
             tool_call=tool_call,
             catalog=catalog,
-            history=None,
             operation_key=None,
             turn=1,
             order=0,
@@ -328,7 +565,6 @@ async def test_durable_runtime_executes_and_replays_resource_read(
         args={"name": skill.name},
         tool_call=load_call,
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=0,
@@ -345,7 +581,6 @@ async def test_durable_runtime_executes_and_replays_resource_read(
         args={"name": skill.name, "path": "references/checklist.md"},
         tool_call=read_call,
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=1,
@@ -356,7 +591,6 @@ async def test_durable_runtime_executes_and_replays_resource_read(
         args={"name": skill.name, "path": "references/checklist.md"},
         tool_call=read_call,
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=1,
@@ -365,6 +599,473 @@ async def test_durable_runtime_executes_and_replays_resource_read(
     assert second == first
     assert json.loads(first["content"])["content"] == "# Checklist"
     assert source.read_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_requires_durable_activation(
+    skill: Skill,
+) -> None:
+    """Requires durable activation before reading a skill resource."""
+    runtime, _, source = make_runtime(skill)
+    catalog = await runtime.discover_catalog("run-1")
+
+    result = await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-1",
+        ),
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=0,
+    )
+
+    # A resource read cannot bootstrap authorization from the local cache or history.
+    assert "Error executing skill" in result["content"]
+    assert source.read_calls == 0
+    assert runtime._state_store.load_run_state("run-1") is None
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_shares_activation_across_runtime_instances(
+    skill: Skill,
+) -> None:
+    """Allows one worker to use activation recorded by another worker."""
+    # Two runtime objects represent workers sharing one durable state store.
+    fake_store = FakeEtagStateStore()
+    state_store_a = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    state_store_b = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    source_a = RuntimeSource(skill)
+    source_b = RuntimeSource(skill)
+    runtime_a = DurableSkillRuntime(
+        agent_name="SkillsAgent", skills=[source_a], state_store=state_store_a
+    )
+    runtime_b = DurableSkillRuntime(
+        agent_name="SkillsAgent", skills=[source_b], state_store=state_store_b
+    )
+    catalog = await runtime_a.discover_catalog("run-1")
+    await runtime_a.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+    cleanup = state_store_a.load(
+        key=runtime_a._state_store.cleanup_index_key("run-1"), default={}
+    )
+    # The run-state record is registered for cleanup independently of worker A.
+    assert runtime_a._state_store.run_state_key("run-1") in cleanup["keys"]
+
+    # Worker B must use A's durable activation instead of loading the source again.
+    result = await runtime_b.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-1",
+        ),
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=1,
+    )
+
+    assert json.loads(result["content"])["content"] == "# Checklist"
+    # Worker B read the resource, but did not reload the skill from its source.
+    assert source_b.load_calls == 0
+    assert source_b.read_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_reuses_existing_durable_activation(
+    skill: Skill,
+) -> None:
+    """A repeated load uses durable activation without another source load."""
+    runtime, _, source = make_runtime(skill)
+    catalog = await runtime.discover_catalog("run-1")
+
+    await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation-1",
+        turn=1,
+        order=0,
+    )
+    result = await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-2"),
+        catalog=catalog,
+        operation_key="load-operation-2",
+        turn=1,
+        order=1,
+    )
+
+    assert json.loads(result["content"])["name"] == skill.name
+    assert source.load_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_shares_resource_budget_across_runtime_instances(
+    skill: Skill,
+) -> None:
+    """Enforces one resource-byte limit across concurrent workers."""
+    # Five 1 MiB resources exceed the 4 MiB per-run resource-byte limit.
+    resource_size = 1024 * 1024
+    large_skill = skill.model_copy(
+        update={
+            "resources": {
+                f"references/{index}.md": SkillResource(
+                    path=f"references/{index}.md",
+                    content=str(index) * resource_size,
+                    media_type="text/markdown",
+                )
+                for index in range(5)
+            }
+        }
+    )
+    # Reads are split across two workers but coordinated through one store.
+    fake_store = FakeEtagStateStore()
+    state_store_a = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    state_store_b = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    runtime_a = DurableSkillRuntime(
+        agent_name="SkillsAgent",
+        skills=[RuntimeSource(large_skill)],
+        state_store=state_store_a,
+    )
+    runtime_b = DurableSkillRuntime(
+        agent_name="SkillsAgent",
+        skills=[RuntimeSource(large_skill)],
+        state_store=state_store_b,
+    )
+    catalog = await runtime_a.discover_catalog("run-1")
+    await runtime_a.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": large_skill.name},
+        tool_call=_tool_call("load_skill", {"name": large_skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+
+    read_tasks = []
+    for index in range(5):
+        path = f"references/{index}.md"
+        runtime = runtime_a if index % 2 else runtime_b
+        read_tasks.append(
+            runtime.execute_tool(
+                instance_id="run-1",
+                fn_name="read_skill_resource",
+                args={"name": large_skill.name, "path": path},
+                tool_call=_tool_call(
+                    "read_skill_resource",
+                    {"name": large_skill.name, "path": path},
+                    f"read-{index}",
+                ),
+                catalog=catalog,
+                operation_key=f"read-{index}-operation",
+                turn=1,
+                order=index + 1,
+            )
+        )
+    # Completion order is intentionally nondeterministic; only the durable byte
+    # total determines which four resources fit within the limit.
+    results = await asyncio.gather(*read_tasks)
+
+    successful = [
+        result for result in results if "Error executing skill" not in result["content"]
+    ]
+    rejected = [
+        result for result in results if "Error executing skill" in result["content"]
+    ]
+    # Four resources fit; the fifth is rejected regardless of which worker wins.
+    assert len(successful) == 4
+    assert len(rejected) == 1
+    state = runtime_a._state_store.load_run_state("run-1")
+    assert state is not None
+    assert state["resource_bytes_used"] == 4 * resource_size
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_rejects_conflicting_operation_reservation(
+    skill: Skill,
+) -> None:
+    """Rejects reuse of an operation key with a different byte count."""
+    runtime, _, _ = make_runtime(skill)
+    size = len("# Checklist".encode("utf-8"))
+    runtime._reserve_resource(
+        "run-1",
+        "operation-1",
+        skill.name,
+        "references/checklist.md",
+        size,
+    )
+
+    with pytest.raises(SkillMalformedError):
+        runtime._reserve_resource(
+            "run-1",
+            "operation-1",
+            skill.name,
+            "references/checklist.md",
+            size + 1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_rejects_changed_resource_size(
+    skill: Skill,
+) -> None:
+    """Rejects a changed size for a resource already reserved in durable state."""
+    runtime, _, _ = make_runtime(skill)
+    size = len("# Checklist".encode("utf-8"))
+    runtime._reserve_resource(
+        "run-1",
+        "operation-1",
+        skill.name,
+        "references/checklist.md",
+        size,
+    )
+
+    with pytest.raises(SkillMalformedError):
+        runtime._reserve_resource(
+            "run-1",
+            "operation-2",
+            skill.name,
+            "references/checklist.md",
+            size + 1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_retries_resource_reservation_etag_conflict(
+    skill: Skill,
+) -> None:
+    """Retries resource reservation after an ETag conflict."""
+    runtime, fake_store, _ = make_runtime(skill)
+    catalog = await runtime.discover_catalog("run-1")
+    await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+    # The reservation update must retry after a conditional-write conflict.
+    fake_store.conflicts_to_inject = 1
+
+    result = await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-1",
+        ),
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=1,
+    )
+
+    assert json.loads(result["content"])["content"] == "# Checklist"
+    state = runtime._state_store.load_run_state("run-1")
+    assert state is not None
+    assert state["resource_bytes_used"] == len("# Checklist".encode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_retries_resource_operation_without_double_charge(
+    skill: Skill,
+) -> None:
+    """Avoids double charging when redelivery recreates a missing result."""
+    # Use separate workers with the same durable store to model redelivery.
+    fake_store = FakeEtagStateStore()
+    state_store_a = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    state_store_b = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    source_a = RuntimeSource(skill)
+    source_b = RuntimeSource(skill)
+    runtime_a = DurableSkillRuntime(
+        agent_name="SkillsAgent", skills=[source_a], state_store=state_store_a
+    )
+    runtime_b = DurableSkillRuntime(
+        agent_name="SkillsAgent", skills=[source_b], state_store=state_store_b
+    )
+    catalog = await runtime_a.discover_catalog("run-1")
+    await runtime_a.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+    read_call = _tool_call(
+        "read_skill_resource",
+        {"name": skill.name, "path": "references/checklist.md"},
+        "read-1",
+    )
+    first = await runtime_a.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=read_call,
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=1,
+    )
+    # Remove only the cached tool result. The durable reservation remains, so
+    # redelivery must not charge the same resource a second time.
+    fake_store.delete(key=runtime_a._state_store.result_key("run-1", "read-operation"))
+
+    second = await runtime_b.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=read_call,
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=1,
+    )
+
+    # The source is read again because its result record was removed, but the
+    # The operation reservation prevents charging the same bytes twice.
+    assert json.loads(second["content"]) == json.loads(first["content"])
+    state = runtime_a._state_store.load_run_state("run-1")
+    assert state is not None
+    assert state["resource_bytes_used"] == len("# Checklist".encode("utf-8"))
+    assert source_b.read_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_rejects_malformed_resource_result(
+    skill: Skill,
+) -> None:
+    """Redacts a runtime adapter result with the wrong resource type."""
+    runtime, _, _ = make_runtime(skill)
+    catalog = await runtime.discover_catalog("run-1")
+    await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+    runtime._runtime.read_resource = AsyncMock(return_value=object())  # type: ignore[method-assign]
+
+    result = await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-1",
+        ),
+        catalog=catalog,
+        operation_key="read-operation",
+        turn=1,
+        order=1,
+    )
+
+    assert "Error executing skill" in result["content"]
+
+
+@pytest.mark.asyncio
+async def test_durable_runtime_keeps_cached_resource_after_reservation_failure(
+    skill: Skill,
+) -> None:
+    """A failed re-reservation does not discard an already cached resource."""
+    runtime, _, _ = make_runtime(skill)
+    catalog = await runtime.discover_catalog("run-1")
+    await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="load_skill",
+        args={"name": skill.name},
+        tool_call=_tool_call("load_skill", {"name": skill.name}, "load-1"),
+        catalog=catalog,
+        operation_key="load-operation",
+        turn=1,
+        order=0,
+    )
+    await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-1",
+        ),
+        catalog=catalog,
+        operation_key="read-operation-1",
+        turn=1,
+        order=1,
+    )
+    runtime._reserve_resource = Mock(  # type: ignore[method-assign]
+        side_effect=SkillMalformedError(
+            skill_name=skill.name,
+            path="references/checklist.md",
+        )
+    )
+
+    result = await runtime.execute_tool(
+        instance_id="run-1",
+        fn_name="read_skill_resource",
+        args={"name": skill.name, "path": "references/checklist.md"},
+        tool_call=_tool_call(
+            "read_skill_resource",
+            {"name": skill.name, "path": "references/checklist.md"},
+            "read-2",
+        ),
+        catalog=catalog,
+        operation_key="read-operation-2",
+        turn=1,
+        order=2,
+    )
+
+    assert "Error executing skill" in result["content"]
+    assert runtime._runtime.has_resource_result(
+        "run-1", skill.name, "references/checklist.md"
+    )
 
 
 @pytest.mark.parametrize(
@@ -390,7 +1091,6 @@ async def test_durable_runtime_redacts_permanent_tool_failures(
         args={"name": skill.name},
         tool_call=_tool_call("load_skill", {"name": skill.name}, "call-1"),
         catalog=catalog,
-        history=None,
         operation_key=None,
         turn=1,
         order=0,
@@ -458,6 +1158,7 @@ def test_durable_runtime_ignores_malformed_dispatch_arguments() -> None:
 
     assert plan.activation_indexes == frozenset({1})
     assert plan.deferred_resource_indexes == frozenset()
+    assert DurableSkillRuntime._tool_call_arguments({"function": None}) is None
 
 
 def test_skill_state_keys_are_stable() -> None:
@@ -573,6 +1274,17 @@ def test_skill_state_store_save_recovers_committed_cleanup_index(
 
     cleanup_index = state_store.load(key=state.cleanup_index_key("run-1"), default={})
     assert cleanup_index["keys"] == [result_key]
+
+
+def test_skill_state_store_cleanup_deletes_run_state_record() -> None:
+    """Includes run-state records in workflow cleanup."""
+    state_store, fake_store = make_state_store()
+    state = SkillStateStore("SkillsAgent", state_store)
+
+    state.save_run_state("run-1", _valid_run_state())
+    state.clear("run-1")
+
+    assert state.run_state_key("run-1") in fake_store.deleted
 
 
 def test_skill_state_store_save_raises_after_cleanup_conflicts_are_exhausted() -> None:

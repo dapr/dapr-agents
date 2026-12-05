@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import threading
 from concurrent.futures import Future
@@ -23,10 +22,6 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
 from pydantic import BaseModel
 
-from dapr_agents.skills._constants import (
-    LOAD_SKILL_TOOL_NAME,
-    READ_SKILL_RESOURCE_TOOL_NAME,
-)
 from dapr_agents.skills._tools import LoadSkillResult, ReadSkillResourceResult
 from dapr_agents.skills.errors import (
     SkillAccessError,
@@ -40,7 +35,6 @@ from dapr_agents.skills.errors import (
     SkillUnsafePathError,
 )
 from dapr_agents.skills.models import (
-    MAX_RESOURCE_BYTES,
     MAX_RUN_RESOURCE_BYTES,
     Skill,
     SkillMetadata,
@@ -49,11 +43,6 @@ from dapr_agents.skills.models import (
 )
 from dapr_agents.skills.source import SkillSource
 
-# These names are part of the persisted tool-history protocol. They are
-# deliberately explicit rather than generic aliases: history rehydration must
-# distinguish an activation result from a resource result before accepting a
-# cached value. The leading underscore keeps these implementation details
-# private to the skills package.
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _ValueT = TypeVar("_ValueT")
 
@@ -108,8 +97,8 @@ class _RunCache:
     """In-memory skill state isolated to one workflow execution.
 
     The lock protects cache and in-flight maps across concurrent tool calls.
-    In-flight futures let duplicate requests await one source operation,
-    while durable history can rehydrate successful results after worker restart.
+    In-flight futures let duplicate requests await one source operation. Cache
+    entries are performance optimizations and can be rebuilt from durable state.
     """
 
     skill_load_results: dict[str, LoadSkillResult] = field(default_factory=dict)
@@ -117,7 +106,6 @@ class _RunCache:
         default_factory=dict
     )
     resource_bytes_used: int = 0
-    history_rehydrated: bool = False
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     in_flight_skill_loads: dict[str, Future[LoadSkillResult]] = field(
@@ -171,11 +159,11 @@ class _DirectSkillSource:
 class SkillRuntimeAdapter:
     """Adapt configured skills and sources to the run-scoped skill runtime.
 
-    The adapter combines direct ``Skill`` values, whose metadata is materialized
-    eagerly, with lazy ``SkillSource`` values. It adds stable catalog provenance
-    and owns per-workflow activation, resource, and history caches. Keeping these
-    concerns here ensures resource reads cross the ``load_skill`` activation
-    boundary first.
+    Direct skills are materialized eagerly; external sources are discovered lazily.
+    The adapter owns process-local caches and in-flight maps for source I/O and
+    local activation checks; these are process-local optimizations, while
+    durable skill state remains the shared source of truth for skill activation,
+    resource usage, and replay.
     """
 
     def __init__(self, skills: Sequence[Skill | SkillSource]) -> None:
@@ -191,28 +179,36 @@ class SkillRuntimeAdapter:
         # until run-start discovery.
         self._direct_catalog: list[_SkillCatalogEntry] = []
         direct_names: set[str] = set()
-        for value in skills:
+
+        # Normalize configured skills and sources for catalog discovery and
+        # subsequent skill/resource lookups.
+        for configured_skill in skills:
             source: SkillSource
-            if isinstance(value, Skill):
-                if value.name in direct_names:
+            if isinstance(configured_skill, Skill):
+                if configured_skill.name in direct_names:
                     # Direct skills are wrapped independently; duplicate names create
                     # ambiguous source IDs. Reject them before the first activity.
-                    raise ValueError(f"Duplicate direct skill name: {value.name}")
-                direct_names.add(value.name)
-                source = _DirectSkillSource(value)
+                    raise ValueError(
+                        f"Duplicate direct skill name: {configured_skill.name}"
+                    )
+                direct_names.add(configured_skill.name)
+                source = _DirectSkillSource(configured_skill)
                 self._direct_catalog.append(
-                    _SkillCatalogEntry(_skill_metadata(value), source.source_id)
+                    _SkillCatalogEntry(
+                        _skill_metadata(configured_skill), source.source_id
+                    )
                 )
-            elif isinstance(value, SkillSource):
-                if id(value) in seen_source_objects:
+            elif isinstance(configured_skill, SkillSource):
+                if id(configured_skill) in seen_source_objects:
                     continue
-                seen_source_objects.add(id(value))
-                source = value
+                seen_source_objects.add(id(configured_skill))
+                source = configured_skill
             else:
                 raise TypeError(
                     "skills must contain only Skill or SkillSource values, "
-                    f"got {type(value).__name__}"
+                    f"got {type(configured_skill).__name__}"
                 )
+
             self._sources.append(source)
             self._source_ids.append(self._source_identity(source))
 
@@ -229,6 +225,7 @@ class SkillRuntimeAdapter:
             if not isinstance(explicit, str) or not explicit.strip():
                 raise TypeError("SkillSource.source_id must be a non-empty string")
             return explicit
+
         # A qualified class name is stable across worker instances. Do not
         # append a positional index: source order can change between runs, so
         # duplicate source classes must provide explicit provenance instead.
@@ -292,9 +289,11 @@ class SkillRuntimeAdapter:
         # and support prompt caching. Ordering is presentation-only; it does not
         # affect routing precedence.
         catalog.sort(key=lambda entry: (entry.source_id, entry.metadata.name))
+
         try:
             return [entry.to_dict() for entry in catalog]
-        except Exception as exc:  # noqa: BLE001 - map catalog serialization failures to a stable public error
+        except Exception as exc:  # noqa: BLE001
+            # Map serialization failures to a stable public error.
             raise SkillCatalogError() from exc
 
     async def _discover_source_catalog(
@@ -305,9 +304,12 @@ class SkillRuntimeAdapter:
     ) -> list[_SkillCatalogEntry]:
         """Discover and validate catalog entries from one configured source."""
         try:
+            # Discover metadata from one resolved snapshot so every catalog entry
+            # routes back to the same source view after replay or worker restart.
             snapshot_id = await source.resolve_snapshot()
             if not isinstance(snapshot_id, str):
                 raise SkillCatalogError()
+
             metadata_items = await source.list_metadata(snapshot_id=snapshot_id)
         except SkillError as exc:
             logger.warning(f"Skill catalog discovery failed: {exc}")
@@ -325,9 +327,15 @@ class SkillRuntimeAdapter:
         try:
             for raw_metadata in metadata_items:
                 metadata = SkillMetadata.model_validate(raw_metadata)
+
                 if metadata.name in names:
                     raise SkillCatalogError(skill_name=metadata.name)
+                # ``names`` is shared across direct and external sources, so
+                # duplicate model-facing names fail before routing is ambiguous.
                 names.add(metadata.name)
+
+                # Persist one snapshot ID per source. Later entries recover it
+                # by source ID, keeping the catalog compact without losing provenance.
                 source_has_snapshot = any(
                     entry.source_id == source_id for entry in entries
                 )
@@ -337,23 +345,47 @@ class SkillRuntimeAdapter:
                 )
         except SkillError:
             raise
-        except Exception as exc:  # noqa: BLE001 - map malformed source metadata to a stable public error
+        except Exception as exc:  # noqa: BLE001
+            # Map malformed source metadata to a stable public error.
             raise SkillCatalogError() from exc
         return entries
+
+    def restore_load_result(self, instance_id: str, result: LoadSkillResult) -> None:
+        """Cache a validated durable activation result without overwriting an existing value."""
+        run_cache = self._run_cache(instance_id)
+        with run_cache.lock:
+            run_cache.skill_load_results.setdefault(result.name, result)
+
+    def has_resource_result(self, instance_id: str, name: str, path: str) -> bool:
+        """Return whether this runtime has a completed local resource result."""
+        run_cache = self._run_cache(instance_id)
+        with run_cache.lock:
+            return (name, path) in run_cache.resource_read_results
+
+    def _discard_cached_resource(self, instance_id: str, name: str, path: str) -> None:
+        """Remove a locally cached result when durable resource reservation fails."""
+        run_cache = self._run_cache(instance_id)
+        with run_cache.lock:
+            cached = run_cache.resource_read_results.pop((name, path), None)
+            if cached is not None:
+                cached_size = len(cached.content.encode("utf-8"))
+                # This counter tracks only bytes currently held in this worker's
+                # cache. Keep it non-negative when removing an entry; durable
+                # run-state usage remains the authoritative budget record.
+                run_cache.resource_bytes_used = max(
+                    0, run_cache.resource_bytes_used - cached_size
+                )
+            # If the entry is already absent, there is nothing to release.
 
     async def load(
         self,
         instance_id: str,
         name: str,
         catalog: Sequence[Mapping[str, Any]],
-        history: Sequence[Any] | None = None,
     ) -> LoadSkillResult:
         """Activate one configured skill, coalescing concurrent requests."""
         run_cache = self._run_cache(instance_id)
         with run_cache.lock:
-            # Rehydrate before checking the cache so worker restart can reuse
-            # previously validated activation results.
-            self._rehydrate_history(run_cache, history)
             cached = run_cache.skill_load_results.get(name)
             if cached is not None:
                 return cached
@@ -399,8 +431,10 @@ class SkillRuntimeAdapter:
 
         raw_skill = await self._call_source(operation, skill_name=name)
         skill = self._validate_source_model(raw_skill, Skill, skill_name=name)
+
         if skill.name != name:
             raise SkillMalformedError(skill_name=name)
+
         return LoadSkillResult(
             name=skill.name,
             instructions=skill.instructions,
@@ -413,9 +447,11 @@ class SkillRuntimeAdapter:
         name: str,
         path: str,
         catalog: Sequence[Mapping[str, Any]],
-        history: Sequence[Any] | None = None,
     ) -> ReadSkillResourceResult:
-        """Read one UTF-8 resource from an activated skill, coalescing concurrent requests."""
+        """Read one UTF-8 resource from an activated skill.
+
+        Concurrent reads for the same resource share one source operation.
+        """
         try:
             _validate_skill_path(path)
         except ValueError as exc:
@@ -425,12 +461,13 @@ class SkillRuntimeAdapter:
         while True:
             load_pending: Future[LoadSkillResult] | None = None
             with run_cache.lock:
-                # Rehydrate before checking the cache so worker restart can reuse
-                # previously validated resource results and budget usage.
-                self._rehydrate_history(run_cache, history)
                 cached = run_cache.resource_read_results.get((name, path))
                 if cached is not None:
+                    # DurableSkillRuntime checks durable activation before calling
+                    # this adapter; direct callers can only populate this cache
+                    # after passing the local activation check below.
                     return cached
+
                 # Resource reads require activation in this workflow execution;
                 # source access alone must not bypass the load_skill boundary.
                 loaded = run_cache.skill_load_results.get(name)
@@ -492,6 +529,7 @@ class SkillRuntimeAdapter:
             else:
                 run_cache.resource_read_results[(name, path)] = result
                 run_cache.resource_bytes_used += size
+
             # Publish the result and release all concurrent waiters atomically.
             self._complete_inflight(
                 run_cache.in_flight_resource_reads,
@@ -523,8 +561,10 @@ class SkillRuntimeAdapter:
         resource = self._validate_source_model(
             raw_resource, SkillResource, skill_name=name, path=path
         )
+
         if resource.path != path:
             raise SkillMalformedError(skill_name=name, path=path)
+
         result = self._to_text_result(name, resource)
         return result, len(result.content.encode("utf-8"))
 
@@ -559,7 +599,8 @@ class SkillRuntimeAdapter:
         """Validate source output without exposing source details."""
         try:
             return model_type.model_validate(value)
-        except Exception as exc:  # noqa: BLE001 - map malformed source output to a stable public error
+        except Exception as exc:  # noqa: BLE001
+            # Map malformed source output to a stable public error.
             raise SkillMalformedError(skill_name=skill_name, path=path) from exc
 
     def clear(self, instance_id: str) -> None:
@@ -599,7 +640,11 @@ class SkillRuntimeAdapter:
         entry: Mapping[str, Any],
         catalog: Sequence[Mapping[str, Any]],
     ) -> str:
-        """Resolve the source snapshot persisted with the catalog."""
+        """Resolve the source snapshot persisted with the catalog.
+
+        One catalog entry stores the snapshot ID for each external source;
+        sibling entries reuse that ID through their shared source ID.
+        """
         source_id = entry.get("_source_id")
         if not isinstance(source_id, str):
             raise SkillCatalogError(skill_name=str(entry.get("name", "unknown")))
@@ -607,26 +652,38 @@ class SkillRuntimeAdapter:
         snapshot_id = entry.get("_snapshot_id")
         if snapshot_id is not None and not isinstance(snapshot_id, str):
             raise SkillCatalogError(skill_name=str(entry.get("name", "unknown")))
+
         if snapshot_id is None:
+            # Most entries omit the snapshot ID because it is stored once per
+            # source. Find the sibling entry that carries the shared value.
             for candidate in catalog:
                 if candidate.get("_source_id") != source_id:
                     continue
+
                 candidate_snapshot = candidate.get("_snapshot_id")
                 if isinstance(candidate_snapshot, str):
                     snapshot_id = candidate_snapshot
                     break
+
         if snapshot_id is None and not isinstance(source, _DirectSkillSource):
+            # External sources require persisted provenance; direct sources do not.
             raise SkillCatalogError(skill_name=str(entry.get("name", "unknown")))
+
         return await source.resolve_snapshot(snapshot_id=snapshot_id)
 
     def _source_for(self, entry: Mapping[str, Any]) -> SkillSource:
-        """Resolve the configured skill source from stable catalog provenance."""
+        """Resolve the configured source from stable catalog provenance."""
         source_id = entry.get("_source_id")
         if not isinstance(source_id, str):
             raise SkillCatalogError(skill_name=str(entry.get("name", "unknown")))
+
+        # Resolve by stable source identity, never by catalog position. This keeps
+        # routing correct when source order differs after replay or restart.
         try:
-            return self._sources[self._source_ids.index(source_id)]
+            source_index = self._source_ids.index(source_id)
+            return self._sources[source_index]
         except ValueError as exc:
+            # An unknown provenance ID must not fall back to another source.
             raise SkillCatalogError(
                 skill_name=str(entry.get("name", "unknown"))
             ) from exc
@@ -640,8 +697,10 @@ class SkillRuntimeAdapter:
             allowed = True
         else:
             allowed = False
+
         if not allowed:
             raise SkillUnsupportedMediaTypeError(skill_name=name, path=resource.path)
+
         if isinstance(resource.content, bytes):
             try:
                 content = resource.content.decode("utf-8")
@@ -655,102 +714,10 @@ class SkillRuntimeAdapter:
                 )
         else:
             content = resource.content
+
         return ReadSkillResourceResult(
             name=name,
             path=resource.path,
             media_type=resource.media_type,
             content=content,
         )
-
-    @staticmethod
-    def _rehydrate_history(run_cache: _RunCache, history: Sequence[Any] | None) -> None:
-        """Rehydrate skill activation and resource state from conversation history.
-
-        The conversation layer supplies the reconstructed history. Rehydrate
-        successful ``load_skill`` results in a first pass so a resource result
-        cannot bypass activation merely because messages were recorded out of
-        order. The second pass can then validate resource provenance and
-        byte budgets against the rehydrated activation state.
-        """
-        if run_cache.history_rehydrated or not history:
-            return
-
-        for message in history:
-            if SkillRuntimeAdapter._message_name(message) == LOAD_SKILL_TOOL_NAME:
-                SkillRuntimeAdapter._rehydrate_history_message(run_cache, message)
-
-        for message in history:
-            if (
-                SkillRuntimeAdapter._message_name(message)
-                == READ_SKILL_RESOURCE_TOOL_NAME
-            ):
-                SkillRuntimeAdapter._rehydrate_history_message(run_cache, message)
-        run_cache.history_rehydrated = True
-
-    @staticmethod
-    def _message_field(message: Any, field: str) -> Any:
-        return (
-            message.get(field)
-            if isinstance(message, dict)
-            else getattr(message, field, None)
-        )
-
-    @staticmethod
-    def _message_name(message: Any) -> Any:
-        return SkillRuntimeAdapter._message_field(message, "name")
-
-    @staticmethod
-    def _rehydrate_history_message(run_cache: _RunCache, message: Any) -> None:
-        """Rehydrate one valid skill tool result from conversation history."""
-        name = SkillRuntimeAdapter._message_field(message, "name")
-        # Ignore unrelated tool messages; only skill results can rebuild this cache.
-        if name not in {
-            LOAD_SKILL_TOOL_NAME,
-            READ_SKILL_RESOURCE_TOOL_NAME,
-        }:
-            return
-        content = SkillRuntimeAdapter._message_field(message, "content")
-        # Only serialized structured results are eligible for history rehydration.
-        if not isinstance(content, str):
-            return
-
-        try:
-            payload = json.loads(content)
-
-            if name == LOAD_SKILL_TOOL_NAME:
-                load_result = LoadSkillResult.model_validate(payload)
-                run_cache.skill_load_results.setdefault(load_result.name, load_result)
-            else:
-                resource_result = ReadSkillResourceResult.model_validate(payload)
-                # Ignore resource results without valid activation; read_resource
-                # will fail closed.
-                loaded = run_cache.skill_load_results.get(resource_result.name)
-                if loaded is None:
-                    return
-
-                if (
-                    loaded.available_resources
-                    and resource_result.path not in loaded.available_resources
-                ):
-                    return
-
-                # Recheck historical results against current resource limits.
-                size = len(resource_result.content.encode("utf-8"))
-                if size > MAX_RESOURCE_BYTES:
-                    raise SkillSizeLimitError(
-                        skill_name=resource_result.name, path=resource_result.path
-                    )
-
-                key = (resource_result.name, resource_result.path)
-                # Count each resource once when rebuilding the run budget.
-                if key not in run_cache.resource_read_results:
-                    if run_cache.resource_bytes_used + size > MAX_RUN_RESOURCE_BYTES:
-                        raise SkillSizeLimitError(
-                            skill_name=resource_result.name, path=resource_result.path
-                        )
-                    run_cache.resource_read_results[key] = resource_result
-                    run_cache.resource_bytes_used += size
-        except (TypeError, ValueError):
-            # Legacy or malformed history is not a cache hit; the normal source
-            # path will validate and reload it through the normal source path.
-            return

@@ -710,7 +710,11 @@ def test_run_tool_routes_skill_calls_and_enforces_activation(
     mock_llm: Mock, skill: Skill
 ) -> None:
     """Resource reads fail before activation and succeed after loading the skill."""
-    agent = make_agent(mock_llm, [skill])
+    fake_store = FakeEtagStateStore()
+    state_store = StateStoreService(
+        store_factory=lambda: fake_store, store_name="skills"
+    )
+    agent = make_agent(mock_llm, [skill], store=state_store)
     agent._infra.get_state = Mock(return_value=MagicMock(messages=[]))
     assert agent._skill_runtime is not None
     catalog_snapshot = agent._run_asyncio_task(
