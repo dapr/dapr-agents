@@ -307,7 +307,7 @@ class SkillStateStore:
                     raise
 
     def save_run_state(self, instance_id: str, value: dict[str, Any]) -> None:
-        """Validate and save one workflow execution's skill coordination state."""
+        """Validate and save one workflow execution's durable skill run state."""
         self.validate_run_state(value)
         self.save(instance_id, self.run_state_key(instance_id), value)
 
@@ -361,7 +361,7 @@ class SkillStateStore:
         raise StateStoreError("Run-state update retry loop exited unexpectedly")
 
     def load_run_state(self, instance_id: str) -> dict[str, Any] | None:
-        """Load and validate one workflow execution's skill coordination state."""
+        """Load and validate one workflow execution's durable skill run state."""
         value, etag = self._state_store.load_with_etag(
             key=self.run_state_key(instance_id), default={}
         )
@@ -384,7 +384,7 @@ class SkillStateStore:
 
     @staticmethod
     def validate_run_state(value: Any) -> None:
-        """Validate the serialized, versioned skill coordination state."""
+        """Validate one workflow's serialized, versioned durable skill run state."""
         try:
             _RunState.model_validate(value)
         except Exception as exc:  # noqa: BLE001
