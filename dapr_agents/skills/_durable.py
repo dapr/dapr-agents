@@ -20,6 +20,15 @@ import json
 import logging
 from typing import Any, Callable, Mapping, Sequence
 
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
+
 from dapr.clients.grpc._state import Concurrency, Consistency
 
 from dapr_agents.skills._constants import (
@@ -78,6 +87,120 @@ class _SkillToolDispatchPlan:
 
     activation_indexes: frozenset[int]
     deferred_resource_indexes: frozenset[int]
+
+
+class _OperationReservation(BaseModel):
+    """Validate one operation's durable resource reservation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resource_key: StrictStr
+    size: StrictInt
+
+    @field_validator("resource_key")
+    @classmethod
+    def validate_resource_key(cls, value: str) -> str:
+        if not value:
+            raise ValueError("resource_key must not be empty")
+        return value
+
+    @field_validator("size")
+    @classmethod
+    def validate_size(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("size must be positive")
+        return value
+
+
+class _ResourceReservation(BaseModel):
+    """Validate one resource's durable reservation and operation keys."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    size: StrictInt
+    operation_keys: list[StrictStr]
+
+    @field_validator("size")
+    @classmethod
+    def validate_size(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("size must be positive")
+        return value
+
+    @field_validator("operation_keys")
+    @classmethod
+    def validate_operation_keys(cls, value: list[str]) -> list[str]:
+        if not value or any(not key for key in value) or len(value) != len(set(value)):
+            raise ValueError("operation_keys must contain unique non-empty values")
+        return value
+
+
+class _RunState(BaseModel):
+    """Validate the versioned durable state for one workflow execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: StrictInt
+    activations: dict[StrictStr, LoadSkillResult]
+    operation_reservations: dict[StrictStr, _OperationReservation]
+    resource_reservations: dict[StrictStr, _ResourceReservation]
+    resource_bytes_used: StrictInt
+
+    @field_validator("version")
+    @classmethod
+    def validate_version(cls, value: int) -> int:
+        if value != _RUN_STATE_VERSION:
+            raise ValueError("unsupported run-state version")
+        return value
+
+    @field_validator("activations")
+    @classmethod
+    def validate_activation_keys(
+        cls, value: dict[str, LoadSkillResult]
+    ) -> dict[str, LoadSkillResult]:
+        for skill_name, activation in value.items():
+            if not skill_name or activation.name != skill_name:
+                raise ValueError("activation keys must match skill names")
+        return value
+
+    @field_validator("operation_reservations", "resource_reservations")
+    @classmethod
+    def validate_reservation_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if any(not key for key in value):
+            raise ValueError("reservation keys must not be empty")
+        return value
+
+    @field_validator("resource_bytes_used")
+    @classmethod
+    def validate_resource_bytes_used(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("resource_bytes_used must not be negative")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reservation_consistency(self) -> "_RunState":
+        total = 0
+        operation_keys: set[str] = set()
+        for resource_key, reservation in self.resource_reservations.items():
+            total += reservation.size
+            for operation_key in reservation.operation_keys:
+                if operation_key in operation_keys:
+                    raise ValueError("operation keys must identify one resource")
+                operation_keys.add(operation_key)
+                operation = self.operation_reservations.get(operation_key)
+                if (
+                    operation is None
+                    or operation.resource_key != resource_key
+                    or operation.size != reservation.size
+                ):
+                    raise ValueError("operation and resource reservations must match")
+
+        if (
+            operation_keys != set(self.operation_reservations)
+            or total != self.resource_bytes_used
+        ):
+            raise ValueError("reservation keys and byte usage must match")
+        return self
 
 
 class SkillStateStore:
@@ -251,148 +374,21 @@ class SkillStateStore:
 
     @staticmethod
     def _empty_run_state() -> dict[str, Any]:
-        return {
-            "version": _RUN_STATE_VERSION,
-            "activations": {},
-            "operation_reservations": {},
-            "resource_reservations": {},
-            "resource_bytes_used": 0,
-        }
+        return _RunState(
+            version=_RUN_STATE_VERSION,
+            activations={},
+            operation_reservations={},
+            resource_reservations={},
+            resource_bytes_used=0,
+        ).model_dump(mode="json")
 
     @staticmethod
     def validate_run_state(value: Any) -> None:
         """Validate the serialized, versioned skill coordination state."""
-        expected_keys = {
-            "version",
-            "activations",
-            "operation_reservations",
-            "resource_reservations",
-            "resource_bytes_used",
-        }
-        if not isinstance(value, dict) or set(value) != expected_keys:
-            raise SkillCatalogError()
-        if value["version"] != _RUN_STATE_VERSION:
-            raise SkillCatalogError()
-
-        activations = value["activations"]
-        operation_reservations = value["operation_reservations"]
-        resource_reservations = value["resource_reservations"]
-        resource_bytes_used = value["resource_bytes_used"]
-        if (
-            not all(
-                isinstance(item, dict)
-                for item in (
-                    activations,
-                    operation_reservations,
-                    resource_reservations,
-                )
-            )
-            or not isinstance(resource_bytes_used, int)
-            or isinstance(resource_bytes_used, bool)
-            or resource_bytes_used < 0
-        ):
-            raise SkillCatalogError()
-
-        SkillStateStore._validate_activations(activations)
-        SkillStateStore._validate_operation_reservations(operation_reservations)
-        total, operation_keys = SkillStateStore._validate_resource_reservations(
-            resource_reservations,
-            operation_reservations,
-        )
-
-        # Every operation must belong to exactly one resource, and the aggregate
-        # resource size must match the persisted usage counter.
-        if (
-            operation_keys != set(operation_reservations)
-            or total != resource_bytes_used
-        ):
-            raise SkillCatalogError()
-
-    @staticmethod
-    def _validate_activations(activations: dict[str, Any]) -> None:
-        """Validate the durable activation results keyed by skill name."""
-        for skill_name, raw_activation in activations.items():
-            if not isinstance(skill_name, str) or not skill_name:
-                raise SkillCatalogError()
-
-            try:
-                activation = LoadSkillResult.model_validate(raw_activation)
-            except Exception as exc:  # noqa: BLE001
-                raise SkillCatalogError() from exc
-
-            if activation.name != skill_name:
-                raise SkillCatalogError()
-
-    @staticmethod
-    def _validate_operation_reservations(
-        operation_reservations: dict[str, Any],
-    ) -> None:
-        """Validate operation keys and their resource reservation payloads."""
-        for operation_key, reservation in operation_reservations.items():
-            if not isinstance(operation_key, str) or not operation_key:
-                raise SkillCatalogError()
-            if not isinstance(reservation, dict) or set(reservation) != {
-                "resource_key",
-                "size",
-            }:
-                raise SkillCatalogError()
-
-            resource_key = reservation["resource_key"]
-            size = reservation["size"]
-            if (
-                not isinstance(resource_key, str)
-                or not resource_key
-                or not isinstance(size, int)
-                or isinstance(size, bool)
-                or size <= 0
-            ):
-                raise SkillCatalogError()
-
-    @staticmethod
-    def _validate_resource_reservations(
-        resource_reservations: dict[str, Any],
-        operation_reservations: dict[str, Any],
-    ) -> tuple[int, set[str]]:
-        """Validate resource reservations and return their totals and operation keys."""
-        total = 0
-        operation_keys: set[str] = set()
-
-        for resource_key, reservation in resource_reservations.items():
-            if not isinstance(resource_key, str) or not resource_key:
-                raise SkillCatalogError()
-            if not isinstance(reservation, dict) or set(reservation) != {
-                "size",
-                "operation_keys",
-            }:
-                raise SkillCatalogError()
-
-            size = reservation["size"]
-            keys = reservation["operation_keys"]
-            if (
-                not isinstance(size, int)
-                or isinstance(size, bool)
-                or size <= 0
-                or not isinstance(keys, list)
-                or not keys
-                or any(not isinstance(key, str) or not key for key in keys)
-                or len(keys) != len(set(keys))
-            ):
-                raise SkillCatalogError()
-
-            total += size
-            for operation_key in keys:
-                if operation_key in operation_keys:
-                    raise SkillCatalogError()
-                operation_keys.add(operation_key)
-
-                expected_reservation = {
-                    "resource_key": resource_key,
-                    "size": size,
-                }
-                if operation_reservations.get(operation_key) != expected_reservation:
-                    raise SkillCatalogError()
-
-        return total, operation_keys
+        try:
+            _RunState.model_validate(value)
+        except Exception as exc:  # noqa: BLE001
+            raise SkillCatalogError() from exc
 
     def load_tool_result(
         self, instance_id: str, operation_key: str
