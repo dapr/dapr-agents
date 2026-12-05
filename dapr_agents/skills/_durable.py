@@ -432,7 +432,7 @@ class SkillStateStore:
                 }
                 SkillMetadata.model_validate(metadata)
             except Exception as exc:  # noqa: BLE001
-                # Map malformed persisted catalog data to a stable public error.
+                # Map malformed persisted catalog data to a public error.
                 raise SkillCatalogError() from exc
 
             source_id = entry.get("_source_id")

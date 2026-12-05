@@ -293,7 +293,7 @@ class SkillRuntimeAdapter:
         try:
             return [entry.to_dict() for entry in catalog]
         except Exception as exc:  # noqa: BLE001
-            # Map serialization failures to a stable public error.
+            # Map serialization failures to a public error.
             raise SkillCatalogError() from exc
 
     async def _discover_source_catalog(
@@ -346,7 +346,7 @@ class SkillRuntimeAdapter:
         except SkillError:
             raise
         except Exception as exc:  # noqa: BLE001
-            # Map malformed source metadata to a stable public error.
+            # Map malformed source metadata to a public error.
             raise SkillCatalogError() from exc
         return entries
 
@@ -575,7 +575,7 @@ class SkillRuntimeAdapter:
         skill_name: str,
         path: str | None = None,
     ) -> _ValueT:
-        """Run source I/O and map source failures to redacted public errors."""
+        """Run source I/O and map failures to public errors without exposing source details."""
         try:
             return await operation()
         except SkillError as exc:
@@ -600,7 +600,7 @@ class SkillRuntimeAdapter:
         try:
             return model_type.model_validate(value)
         except Exception as exc:  # noqa: BLE001
-            # Map malformed source output to a stable public error.
+            # Map malformed source output to a public error.
             raise SkillMalformedError(skill_name=skill_name, path=path) from exc
 
     def clear(self, instance_id: str) -> None:
