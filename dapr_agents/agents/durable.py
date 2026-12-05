@@ -495,10 +495,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             if self._agents_as_tools and self.execution.tool_choice is None:
                 self.execution.tool_choice = AGENT_DEFAULT_TOOL_CHOICE
 
-        # Skill tools are included in ``tools`` before ``AgentBase`` so their
-        # static definitions are present in agent-registry metadata as well as
-        # in the runtime executor.
-
         # Register built-in tools (e.g., ``ask_user``) unless the caller opted
         # out via ``execution.builtin_tools``. These are lazy: streaming must
         # be enabled and a session stream_context must be present for the tool
