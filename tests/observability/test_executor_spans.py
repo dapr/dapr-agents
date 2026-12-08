@@ -122,7 +122,7 @@ class TestTracingObserver:
         assert attrs["llm.token_count.prompt"] == 5
         assert attrs["gen_ai.usage.output_tokens"] == 2
         assert attrs["gen_ai.usage.cache_write.input_tokens"] == 3
-        assert "gen_ai.usage.cache_creation.input_tokens" not in attrs
+        assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 3
         assert attrs["gen_ai.usage.cache_read.input_tokens"] == 7
         assert attrs["executor.cost_usd"] == 0.1
         assert attrs["executor.num_turns"] == 2

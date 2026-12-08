@@ -41,6 +41,7 @@ from ..constants import (
     GEN_AI_TOOL_NAME,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
+    _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     GEN_AI_USAGE_INPUT_TOKENS,
     GEN_AI_USAGE_OUTPUT_TOKENS,
     INPUT_MIME_TYPE,
@@ -64,10 +65,15 @@ _EXECUTOR_ERROR = "executor_error"
 _TOOL_ERROR = "tool_error"
 
 # ResultMessage-style usage keys -> span attributes (GenAI + OpenInference).
+# Dual-emit the legacy cache_creation attribute for one deprecation release so
+# existing dashboards and queries keep receiving data during migration.
 _USAGE_ATTRIBUTES = {
     "input_tokens": (GEN_AI_USAGE_INPUT_TOKENS, LLM_TOKEN_COUNT_PROMPT),
     "output_tokens": (GEN_AI_USAGE_OUTPUT_TOKENS, LLM_TOKEN_COUNT_COMPLETION),
-    "cache_creation_input_tokens": (GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,),
+    "cache_creation_input_tokens": (
+        GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
+        _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+    ),
     "cache_read_input_tokens": (GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,),
 }
 _RUN_ATTRIBUTES = {

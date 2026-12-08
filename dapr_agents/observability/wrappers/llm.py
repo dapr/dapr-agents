@@ -30,6 +30,7 @@ from ..constants import (
     GEN_AI_USAGE_OUTPUT_TOKENS,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
+    _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     GEN_AI_INPUT_MESSAGES,
     GEN_AI_OUTPUT_MESSAGES,
     GEN_AI_RESPONSE_ID,
@@ -530,6 +531,7 @@ class LLMWrapper(LLMStreamingMixin):
                 if isinstance(usage, dict)
                 else getattr(usage, "prompt_tokens_details", None)
             )
+            cache_write_tokens = None
             if prompt_details is not None:
                 cached = (
                     prompt_details.get("cached_tokens")
@@ -538,15 +540,13 @@ class LLMWrapper(LLMStreamingMixin):
                 )
                 if cached is not None:
                     span.set_attribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cached)
+                # OpenAI-compatible proxies/providers (e.g. OpenRouter, LiteLLM)
+                # expose cache writes via prompt_tokens_details.cache_write_tokens.
                 cache_write_tokens = (
                     prompt_details.get("cache_write_tokens")
                     if isinstance(prompt_details, dict)
                     else getattr(prompt_details, "cache_write_tokens", None)
                 )
-                if cache_write_tokens is not None:
-                    span.set_attribute(
-                        GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, cache_write_tokens
-                    )
 
             # Top-level cache_creation_input_tokens (e.g. Anthropic prompt caching)
             cache_creation = (
@@ -554,9 +554,19 @@ class LLMWrapper(LLMStreamingMixin):
                 if isinstance(usage, dict)
                 else getattr(usage, "cache_creation_input_tokens", None)
             )
-            if cache_creation is not None:
+            # Prefer top-level cache_creation_input_tokens over nested
+            # prompt_tokens_details.cache_write_tokens if both are present.
+            resolved_cache_write = (
+                cache_creation if cache_creation is not None else cache_write_tokens
+            )
+            if resolved_cache_write is not None:
                 span.set_attribute(
-                    GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, cache_creation
+                    GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, resolved_cache_write
+                )
+                # Dual-emit legacy attribute for one deprecation release.
+                span.set_attribute(
+                    _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+                    resolved_cache_write,
                 )
             # Top-level cache_read_input_tokens (e.g. Anthropic prompt caching)
             cache_read = (

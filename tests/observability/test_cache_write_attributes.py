@@ -13,13 +13,13 @@
 
 from types import SimpleNamespace
 
+import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from dapr_agents.observability import constants
 from dapr_agents.observability.constants import (
-    GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
 )
@@ -38,12 +38,13 @@ def test_cache_write_constant_and_legacy_alias():
     assert (
         GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS == "gen_ai.usage.cache_write.input_tokens"
     )
-    assert (
-        GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS
-        == "gen_ai.usage.cache_creation.input_tokens"
-    )
+    with pytest.warns(
+        DeprecationWarning, match="GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS"
+    ):
+        legacy = constants.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS
+    assert legacy == "gen_ai.usage.cache_creation.input_tokens"
     assert "GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS" in constants.__all__
-    assert "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS" in constants.__all__
+    assert "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS" not in constants.__all__
 
 
 def test_set_token_attributes_emits_cache_write_for_anthropic():
@@ -63,7 +64,7 @@ def test_set_token_attributes_emits_cache_write_for_anthropic():
 
     attrs = exporter.get_finished_spans()[0].attributes
     assert attrs[GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] == 10
-    assert GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS not in attrs
+    assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 10
     assert attrs[GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 20
 
 
@@ -101,7 +102,7 @@ def test_set_token_attributes_emits_cache_write_for_openai_dict_and_object():
     for s in spans:
         assert s.attributes[GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] == 15
         assert s.attributes[GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 30
-        assert GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS not in s.attributes
+        assert s.attributes["gen_ai.usage.cache_creation.input_tokens"] == 15
 
 
 def test_set_token_attributes_cache_write_zero_and_none():
@@ -123,4 +124,24 @@ def test_set_token_attributes_cache_write_zero_and_none():
 
     spans = exporter.get_finished_spans()
     assert spans[0].attributes[GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] == 0
+    assert spans[0].attributes["gen_ai.usage.cache_creation.input_tokens"] == 0
     assert GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS not in spans[1].attributes
+    assert "gen_ai.usage.cache_creation.input_tokens" not in spans[1].attributes
+
+
+def test_set_token_attributes_top_level_cache_creation_precedence():
+    tracer, exporter = _make_span_and_exporter()
+    wrapper = LLMWrapper(tracer=tracer)
+    response = SimpleNamespace(
+        usage={
+            "cache_creation_input_tokens": 12,
+            "prompt_tokens_details": {"cache_write_tokens": 5},
+        }
+    )
+
+    with tracer.start_as_current_span("llm-both") as span:
+        wrapper._set_token_attributes(span, response)
+
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs[GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS] == 12
+    assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 12
