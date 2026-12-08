@@ -37,6 +37,7 @@ from dapr_agents.agents.configs import (
     StateModelBundle,
 )
 from dapr_agents.types.exceptions import WorkflowStateConflictError
+from dapr_agents.storage.daprstores.stateservice import _NonObjectStateError
 
 
 logger = logging.getLogger(__name__)
@@ -756,6 +757,8 @@ class DaprInfra:
 
         Reads the index to discover agent names, then bulk-fetches per-agent
         metadata keys.  Missing keys (stale index entries) are silently skipped.
+        Non-object metadata is logged and skipped using isolated reads when
+        the initial bulk read fails validation. Backend read failures propagate.
 
         Args:
             exclude_self: If True, omit this agent from results.
@@ -786,10 +789,26 @@ class DaprInfra:
 
             # Build per-agent key list and bulk-fetch
             agent_keys = [self._agent_registry_key(name, team) for name in agent_names]
-            bulk_results = self.registry_state.load_many(
-                keys=agent_keys,
-                state_metadata=partition_meta,
-            )
+            try:
+                bulk_results = self.registry_state.load_many(
+                    keys=agent_keys,
+                    state_metadata=partition_meta,
+                )
+            except _NonObjectStateError:
+                # Preserve registry discovery's tolerance for non-object metadata
+                # without suppressing transport or other state-store errors.
+                bulk_results = {}
+                for key in agent_keys:
+                    try:
+                        bulk_results.update(
+                            self.registry_state.load_many(
+                                keys=[key], state_metadata=partition_meta
+                            )
+                        )
+                    except _NonObjectStateError:
+                        logger.error(
+                            f"Agent registry key '{key}' contains non-object metadata; skipping."
+                        )
 
             # Map results back to agent names, skipping missing keys
             agents_metadata: Dict[str, Any] = {}

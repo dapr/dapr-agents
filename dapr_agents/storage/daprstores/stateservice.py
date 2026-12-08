@@ -38,6 +38,10 @@ class StateStoreError(RuntimeError):
     """Raised when high-level state operations fail."""
 
 
+class _NonObjectStateError(StateStoreError):
+    """Identify non-object bulk payloads separately from backend read failures."""
+
+
 class StateStoreService:
     """
     High-level state helper that composes a `DaprStateStore` instance.
@@ -393,7 +397,7 @@ class StateStoreService:
                     f"State for key '{item.key}' is not valid JSON: {exc}"
                 ) from exc
             if not isinstance(parsed, dict):
-                raise StateStoreError(
+                raise _NonObjectStateError(
                     f"State for key '{item.key}' must be a dict, got {type(parsed)}"
                 )
             logical_key = self._strip_prefix(item.key)
