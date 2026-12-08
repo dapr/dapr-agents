@@ -38,6 +38,8 @@ class StateStoreError(RuntimeError):
     """Raised when high-level state operations fail."""
 
 
+# DaprInfra.get_agents_metadata catches this internal exception to isolate
+# non-object metadata without suppressing backend read failures.
 class _NonObjectStateError(StateStoreError):
     """Identify non-object bulk payloads separately from backend read failures."""
 

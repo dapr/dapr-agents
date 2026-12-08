@@ -807,7 +807,8 @@ class DaprInfra:
                         )
                     except _NonObjectStateError:
                         logger.error(
-                            f"Agent registry key '{key}' contains non-object metadata; skipping."
+                            "Agent registry key '%s' contains non-object metadata; skipping.",
+                            key,
                         )
 
             # Map results back to agent names, skipping missing keys
