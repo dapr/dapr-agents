@@ -12,7 +12,7 @@
 #
 
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # ============================================================================
 # Library Imports
@@ -218,14 +218,18 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
-    if name == "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS":
-        warnings.warn(
-            "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS is deprecated and will be "
-            "removed in a future release; use GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS "
-            "instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+if TYPE_CHECKING:
+    GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS: str
+else:
+
+    def __getattr__(name: str) -> str:
+        if name == "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS":
+            warnings.warn(
+                "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS is deprecated and will be "
+                "removed in a future release; use GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS "
+                "instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
