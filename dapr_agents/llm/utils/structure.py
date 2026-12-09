@@ -747,9 +747,9 @@ class StructureHandler:
         return validated.model_dump()
 
     @staticmethod
-    def _validate_model_sequence(
-        result: Any, item_cls: Type[BaseModel]
-    ) -> List[Dict[str, Any]]:
+    def _parse_sequence_input(
+        result: Any, label: str
+    ) -> Union[List[Any], tuple[Any, ...]]:
         items: Any = result
         if isinstance(items, str):
             raw = items
@@ -759,21 +759,27 @@ class StructureHandler:
                 repaired = _repair_json_content(raw)
                 if not repaired:
                     raise TypeError(
-                        f"Validation failed for list of {item_cls.__name__}: "
+                        f"Validation failed for {label}: "
                         "string result is not valid JSON."
                     )
                 try:
                     items = json.loads(repaired)
                 except json.JSONDecodeError as e:
-                    raise TypeError(
-                        f"Validation failed for list of {item_cls.__name__}: {e}"
-                    ) from e
+                    raise TypeError(f"Validation failed for {label}: {e}") from e
 
         if not isinstance(items, (list, tuple)):
             raise TypeError(
-                f"Expected a sequence of {item_cls.__name__}, "
-                f"got {type(items).__name__}."
+                f"Expected a sequence for {label}, got {type(items).__name__}."
             )
+        return items
+
+    @staticmethod
+    def _validate_model_sequence(
+        result: Any, item_cls: Type[BaseModel]
+    ) -> List[Dict[str, Any]]:
+        items = StructureHandler._parse_sequence_input(
+            result, f"list of {item_cls.__name__}"
+        )
 
         validated_items: List[Dict[str, Any]] = []
         for idx, item in enumerate(items):
@@ -786,6 +792,30 @@ class StructureHandler:
                     f"Validation failed for item {idx} of {item_cls.__name__}: {e}"
                 ) from e
         return validated_items
+
+    @staticmethod
+    def _validate_fixed_model_tuple(
+        result: Any, elem_types: tuple[Any, ...], expected_type: Any
+    ) -> tuple[Any, ...]:
+        items = StructureHandler._parse_sequence_input(result, str(expected_type))
+        if len(items) != len(elem_types):
+            raise TypeError(
+                f"Expected a {len(elem_types)}-item tuple for {expected_type}, "
+                f"got {len(items)}."
+            )
+
+        validated_items: List[Any] = []
+        for idx, (item, elem_type) in enumerate(zip(items, elem_types)):
+            try:
+                validated_items.append(
+                    StructureHandler.validate_against_signature(item, elem_type)
+                )
+            except (ValidationError, StructureError, TypeError) as e:
+                raise TypeError(
+                    f"Validation failed for tuple item {idx} "
+                    f"({StructureHandler._variant_label(elem_type)}): {e}"
+                ) from e
+        return tuple(validated_items)
 
     @staticmethod
     def _variant_label(variant: Any) -> str:
@@ -814,6 +844,7 @@ class StructureHandler:
         Supports:
         - Single BaseModel
         - List[BaseModel] / tuple[BaseModel, ...]
+        - Fixed-length tuples containing BaseModels (e.g. tuple[ModelA, ModelB], tuple[ModelA, str])
         - Union[BaseModel, ...] / Optional[BaseModel] / PEP 604 `A | B`
         - Primitives (int, str, bool, etc.)
         - Dict[str, Any], List[Dict[str, Any]]
@@ -916,6 +947,7 @@ class StructureHandler:
                 ) from e
 
         # Handle homogeneous sequence of BaseModel (list[Model], List[Model], Iterable[Model], tuple[Model, ...])
+        # and fixed-length tuples containing BaseModels (e.g. tuple[ModelA, ModelB], tuple[ModelA, str]).
         if origin in (list, List, tuple, Iterable) and args:
             is_homogeneous = origin is not tuple or (
                 len(args) == 2 and args[1] is Ellipsis
@@ -924,6 +956,10 @@ class StructureHandler:
                 item_type = StructureHandler.unwrap_annotated_type(args[0])
                 if isinstance(item_type, type) and issubclass(item_type, BaseModel):
                     return StructureHandler._validate_model_sequence(result, item_type)
+            elif any(StructureHandler.resolve_all_pydantic_models(arg) for arg in args):
+                return StructureHandler._validate_fixed_model_tuple(
+                    result, args, expected_type
+                )
 
         # Handle Dict[str, Any]
         if origin is dict and isinstance(result, dict):

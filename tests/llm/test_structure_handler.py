@@ -24,6 +24,7 @@ from typing import Annotated, Any, List, Optional, Union
 from unittest.mock import MagicMock
 
 import inspect
+import json
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -365,6 +366,36 @@ class TestValidateAgainstSignature:
         with pytest.raises(TypeError):
             StructureHandler.validate_against_signature(123, list[_Alpha])
 
+    def test_fixed_length_model_tuples_return_dumped_dicts(self):
+        # Heterogeneous model tuples validate element-wise and dump models to JSON-serializable dicts.
+        hetero = StructureHandler.validate_against_signature(
+            (_Alpha(alpha=1), _Beta(beta="two")), tuple[_Alpha, _Beta]
+        )
+        assert hetero == ({"alpha": 1}, {"beta": "two"})
+        assert json.loads(json.dumps(hetero)) == [{"alpha": 1}, {"beta": "two"}]
+
+        assert StructureHandler.validate_against_signature(
+            '[{"alpha": 3}, {"beta": "four"}]', tuple[_Alpha, _Beta]
+        ) == ({"alpha": 3}, {"beta": "four"})
+
+        # Mixed model + primitive and single-element fixed tuples also dump model elements.
+        assert StructureHandler.validate_against_signature(
+            (_Alpha(alpha=5), "label"), tuple[_Alpha, str]
+        ) == ({"alpha": 5}, "label")
+        assert StructureHandler.validate_against_signature(
+            (_Alpha(alpha=6),), tuple[_Alpha]
+        ) == ({"alpha": 6},)
+
+        # Wrong length or invalid element raises TypeError.
+        with pytest.raises(TypeError, match="2-item tuple"):
+            StructureHandler.validate_against_signature(
+                [{"alpha": 1}], tuple[_Alpha, _Beta]
+            )
+        with pytest.raises(TypeError, match="tuple item 1"):
+            StructureHandler.validate_against_signature(
+                [{"alpha": 1}, {"wrong": 2}], tuple[_Alpha, _Beta]
+            )
+
     def test_pep604_primitive_union(self):
         assert StructureHandler.validate_against_signature("hi", str | int) == "hi"
         assert StructureHandler.validate_against_signature("42", int | str) == "42"
@@ -377,6 +408,7 @@ class TestValidateAgainstSignature:
         def fn_union() -> _Alpha | _Beta: ...
         def fn_opt() -> _Alpha | None: ...
         def fn_list() -> list[_Alpha]: ...
+        def fn_tuple() -> tuple[_Alpha, _Beta]: ...
 
         assert await validate_result({"beta": "ok"}, inspect.signature(fn_union)) == {
             "beta": "ok"
@@ -385,3 +417,6 @@ class TestValidateAgainstSignature:
         assert await validate_result(
             [_Alpha(alpha=10)], inspect.signature(fn_list)
         ) == [{"alpha": 10}]
+        assert await validate_result(
+            (_Alpha(alpha=11), _Beta(beta="pair")), inspect.signature(fn_tuple)
+        ) == ({"alpha": 11}, {"beta": "pair"})
