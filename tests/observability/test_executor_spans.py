@@ -99,6 +99,7 @@ class TestTracingObserver:
                     "usage": {
                         "input_tokens": 5,
                         "output_tokens": 2,
+                        "cache_creation_input_tokens": 3,
                         "cache_read_input_tokens": 7,
                     },
                     "cost_usd": 0.1,
@@ -120,6 +121,8 @@ class TestTracingObserver:
         assert attrs["gen_ai.usage.input_tokens"] == 5
         assert attrs["llm.token_count.prompt"] == 5
         assert attrs["gen_ai.usage.output_tokens"] == 2
+        assert attrs["gen_ai.usage.cache_write.input_tokens"] == 3
+        assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 3
         assert attrs["gen_ai.usage.cache_read.input_tokens"] == 7
         assert attrs["executor.cost_usd"] == 0.1
         assert attrs["executor.num_turns"] == 2
