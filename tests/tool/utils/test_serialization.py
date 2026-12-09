@@ -19,6 +19,7 @@ from decimal import Decimal
 from enum import Enum
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -432,6 +433,23 @@ class TestSerializeToolResult:
         # Truly unsupported keys (e.g. tuples) still fall back to str().
         unsupported_key_dict = {("a", "b"): 1}
         assert serialize_tool_result(unsupported_key_dict) == str(unsupported_key_dict)
+
+        # Distinct keys that collide after normalization fall back to str() rather than dropping data.
+        enum_collision = {LabelKey.ALPHA: "from-enum", "alpha": "from-str"}
+        assert serialize_tool_result(enum_collision) == str(enum_collision)
+
+        path_collision = {Path("a"): 1, "a": 2}
+        assert serialize_tool_result(path_collision) == str(path_collision)
+
+    def test_serialize_magic_mock_and_deep_nesting_fall_back_without_recursion_error(
+        self,
+    ):
+        """Self-generating mocks (e.g. MagicMock) and overly deep structures fall back cleanly to str()."""
+        mock = MagicMock()
+        assert serialize_tool_result(mock) == str(mock)
+
+        nested_mock = {"mock": MagicMock()}
+        assert serialize_tool_result(nested_mock) == str(nested_mock)
 
     def test_serialize_pydantic_v2_no_arg_mock_and_serializer_type_error(self):
         """Zero-arg model_dump mocks work without masking real serializer TypeErrors."""

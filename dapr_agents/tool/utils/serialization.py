@@ -29,6 +29,8 @@ from uuid import UUID
 
 logger = logging.getLogger(__name__)
 
+_MAX_SERIALIZATION_DEPTH = 64
+
 
 def _extract_text_from_content_block(item: Any) -> str:
     """Extract text from a single MCP content block.
@@ -158,11 +160,13 @@ def _to_jsonable(
     _allow_dunder_dict: bool = True,
 ) -> Any:
     """Recursively convert tool results into JSON-serializable structures."""
+    if _depth > _MAX_SERIALIZATION_DEPTH:
+        raise ValueError("Maximum serialization depth exceeded")
     if isinstance(value, Enum):
         return _to_jsonable(
             value.value,
             _seen,
-            _depth=_depth,
+            _depth=_depth + 1,
             _allow_dunder_dict=False,
         )
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -189,15 +193,18 @@ def _to_jsonable(
 
     if isinstance(value, dict):
         with _guard(value, _seen):
-            return {
-                _to_jsonable_key(k): _to_jsonable(
+            normalized: dict[Any, Any] = {}
+            for k, v in value.items():
+                nk = _to_jsonable_key(k)
+                if nk in normalized:
+                    raise ValueError("Duplicate key after JSON key normalization")
+                normalized[nk] = _to_jsonable(
                     v,
                     _seen,
                     _depth=_depth + 1,
                     _allow_dunder_dict=False,
                 )
-                for k, v in value.items()
-            }
+            return normalized
 
     if not isinstance(value, (type, types.ModuleType)):
         if hasattr(value, "model_dump") and callable(value.model_dump):
@@ -293,7 +300,7 @@ def serialize_tool_result(result: Any) -> str:
 
     try:
         return json.dumps(_to_jsonable(result, set()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         # Final fallback: convert to string
         # This handles non-JSON-serializable objects gracefully
         return str(result)
