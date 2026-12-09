@@ -396,6 +396,38 @@ class TestValidateAgainstSignature:
                 [{"alpha": 1}, {"wrong": 2}], tuple[_Alpha, _Beta]
             )
 
+    def test_sequences_of_union_optional_and_tuple_models_return_dumped_dicts(self):
+        union_list = StructureHandler.validate_against_signature(
+            [_Alpha(alpha=1), _Beta(beta="two")], list[_Alpha | _Beta]
+        )
+        assert union_list == [{"alpha": 1}, {"beta": "two"}]
+        assert json.loads(json.dumps(union_list)) == [{"alpha": 1}, {"beta": "two"}]
+
+        assert StructureHandler.validate_against_signature(
+            '[{"alpha": 3}, {"beta": "four"}]', list[Union[_Alpha, _Beta]]
+        ) == [{"alpha": 3}, {"beta": "four"}]
+
+        optional_list = StructureHandler.validate_against_signature(
+            [_Alpha(alpha=5), None], list[Optional[_Alpha]]
+        )
+        assert optional_list == [{"alpha": 5}, None]
+        assert json.loads(json.dumps(optional_list)) == [{"alpha": 5}, None]
+
+        tuple_list = StructureHandler.validate_against_signature(
+            [(_Alpha(alpha=6), "tag")], list[tuple[_Alpha, str]]
+        )
+        assert tuple_list == [({"alpha": 6}, "tag")]
+        assert json.loads(json.dumps(tuple_list)) == [[{"alpha": 6}, "tag"]]
+
+        assert StructureHandler.validate_against_signature(
+            [_Alpha(alpha=7), _Beta(beta="eight")], tuple[_Alpha | _Beta, ...]
+        ) == [{"alpha": 7}, {"beta": "eight"}]
+
+        with pytest.raises(TypeError, match="item 1"):
+            StructureHandler.validate_against_signature(
+                [{"alpha": 1}, {"neither": True}], list[_Alpha | _Beta]
+            )
+
     def test_pep604_primitive_union(self):
         assert StructureHandler.validate_against_signature("hi", str | int) == "hi"
         assert StructureHandler.validate_against_signature("42", int | str) == "42"
@@ -409,6 +441,7 @@ class TestValidateAgainstSignature:
         def fn_opt() -> _Alpha | None: ...
         def fn_list() -> list[_Alpha]: ...
         def fn_tuple() -> tuple[_Alpha, _Beta]: ...
+        def fn_union_list() -> list[_Alpha | _Beta]: ...
 
         assert await validate_result({"beta": "ok"}, inspect.signature(fn_union)) == {
             "beta": "ok"
@@ -420,3 +453,6 @@ class TestValidateAgainstSignature:
         assert await validate_result(
             (_Alpha(alpha=11), _Beta(beta="pair")), inspect.signature(fn_tuple)
         ) == ({"alpha": 11}, {"beta": "pair"})
+        assert await validate_result(
+            [_Alpha(alpha=12), _Beta(beta="mix")], inspect.signature(fn_union_list)
+        ) == [{"alpha": 12}, {"beta": "mix"}]

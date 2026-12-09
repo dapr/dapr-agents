@@ -794,6 +794,47 @@ class StructureHandler:
         return validated_items
 
     @staticmethod
+    def _contains_pydantic_model(tp: Any) -> bool:
+        tp = StructureHandler.unwrap_annotated_type(tp)
+        if isinstance(tp, type):
+            try:
+                return issubclass(tp, BaseModel)
+            except TypeError:
+                return False
+
+        origin = get_origin(tp)
+        args = get_args(tp)
+        if origin in UNION_ORIGINS:
+            return any(StructureHandler._contains_pydantic_model(arg) for arg in args)
+        if origin in (list, List, tuple, Iterable) and args:
+            inner_args = (
+                (args[0],)
+                if origin is tuple and len(args) == 2 and args[1] is Ellipsis
+                else args
+            )
+            return any(
+                StructureHandler._contains_pydantic_model(inner) for inner in inner_args
+            )
+        return False
+
+    @staticmethod
+    def _validate_typed_sequence(
+        result: Any, item_type: Any, expected_type: Any
+    ) -> List[Any]:
+        items = StructureHandler._parse_sequence_input(result, str(expected_type))
+        validated_items: List[Any] = []
+        for idx, item in enumerate(items):
+            try:
+                validated_items.append(
+                    StructureHandler.validate_against_signature(item, item_type)
+                )
+            except (ValidationError, StructureError, TypeError) as e:
+                raise TypeError(
+                    f"Validation failed for item {idx} of {expected_type}: {e}"
+                ) from e
+        return validated_items
+
+    @staticmethod
     def _validate_fixed_model_tuple(
         result: Any, elem_types: tuple[Any, ...], expected_type: Any
     ) -> tuple[Any, ...]:
@@ -899,7 +940,7 @@ class StructureHandler:
             model_variants: List[Any] = []
             other_variants: List[Any] = []
             for variant in unwrapped_args:
-                if StructureHandler.resolve_all_pydantic_models(variant):
+                if StructureHandler._contains_pydantic_model(variant):
                     model_variants.append(variant)
                 else:
                     other_variants.append(variant)
@@ -946,8 +987,9 @@ class StructureHandler:
                     f"Validation failed for {expected_type.__name__}: {e}"
                 ) from e
 
-        # Handle homogeneous sequence of BaseModel (list[Model], List[Model], Iterable[Model], tuple[Model, ...])
-        # and fixed-length tuples containing BaseModels (e.g. tuple[ModelA, ModelB], tuple[ModelA, str]).
+        # Handle homogeneous sequences containing BaseModels (e.g. list[Model],
+        # tuple[Model, ...], list[ModelA | ModelB], list[Optional[Model]],
+        # list[tuple[Model, str]]) and fixed-length tuples containing BaseModels.
         if origin in (list, List, tuple, Iterable) and args:
             is_homogeneous = origin is not tuple or (
                 len(args) == 2 and args[1] is Ellipsis
@@ -956,7 +998,11 @@ class StructureHandler:
                 item_type = StructureHandler.unwrap_annotated_type(args[0])
                 if isinstance(item_type, type) and issubclass(item_type, BaseModel):
                     return StructureHandler._validate_model_sequence(result, item_type)
-            elif any(StructureHandler.resolve_all_pydantic_models(arg) for arg in args):
+                if StructureHandler._contains_pydantic_model(item_type):
+                    return StructureHandler._validate_typed_sequence(
+                        result, item_type, expected_type
+                    )
+            elif any(StructureHandler._contains_pydantic_model(arg) for arg in args):
                 return StructureHandler._validate_fixed_model_tuple(
                     result, args, expected_type
                 )
