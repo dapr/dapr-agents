@@ -24,6 +24,7 @@ can come back when the runtime reports nothing.
 from __future__ import annotations
 
 import copy
+import pickle
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 from unittest.mock import MagicMock, patch
@@ -602,4 +603,32 @@ class TestDaprClientCachingAndFactorySync:
 
         assert chat.client.get_metadata() is meta_ok
         assert chat.client.get_metadata() is meta_ok
+        assert grpc_client.get_metadata.call_count == 2
+
+    def test_pickle_roundtrip_recreates_lock_and_drops_cache(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dapr_agents.llm.dapr.chat import DaprChatClient
+
+        meta_1 = SimpleNamespace(registered_components=[], extended_metadata={"n": "1"})
+        meta_2 = SimpleNamespace(registered_components=[], extended_metadata={"n": "2"})
+        grpc_client = _make_fake_grpc_client()
+        grpc_client.get_metadata.side_effect = [meta_1, meta_2]
+
+        monkeypatch.setattr(
+            "dapr_agents.llm.dapr.client.default_dapr_client_factory",
+            lambda: grpc_client,
+        )
+
+        chat = DaprChatClient(component_name="conversation")
+        assert chat.client.get_metadata() is meta_1
+        assert grpc_client.get_metadata.call_count == 1
+
+        restored = pickle.loads(pickle.dumps(chat))
+        assert restored.component_name == "conversation"
+        assert restored.client is not chat.client
+        # Cache is dropped on pickle and lock is recreated, so the restored
+        # instance fetches fresh metadata and caches it on subsequent calls.
+        assert restored.client.get_metadata() is meta_2
+        assert restored.client.get_metadata() is meta_2
         assert grpc_client.get_metadata.call_count == 2

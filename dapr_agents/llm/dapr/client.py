@@ -77,6 +77,16 @@ class DaprInferenceClient:
             metadata_cache_ttl=self._metadata_cache_ttl,
         )
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_metadata_cache_lock", None)
+        state["_metadata_cache"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._metadata_cache_lock = threading.Lock()
+
     def _build_client(self):
         factory = self._client_factory or default_dapr_client_factory
         return factory()
@@ -294,7 +304,12 @@ class DaprInferenceClientBase(LLMClientBase):
         deep: bool = False,
     ) -> Self:
         copied = super().model_copy(update=update, deep=deep)
-        copied._client = copied.get_client()
+        # ``super().model_copy()`` already invokes ``__copy__``/``__deepcopy__``
+        # (which rebuild ``_client``), then applies ``update`` directly to
+        # ``__dict__`` bypassing ``__setattr__``. Rebuild ``_client`` again when
+        # ``update`` supplies ``client_factory`` so the new factory takes effect.
+        if update and "client_factory" in update:
+            copied._client = copied.get_client()
         return copied
 
     def get_config(self) -> DaprInferenceClientConfig:
