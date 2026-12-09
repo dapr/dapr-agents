@@ -23,6 +23,7 @@ can come back when the runtime reports nothing.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 from unittest.mock import MagicMock, patch
@@ -410,7 +411,7 @@ class TestDaprClientCachingAndFactorySync:
         assert chat.client.get_metadata() is meta_default
         assert grpc_default.get_metadata.call_count == 1
 
-    def test_bypassing_setattr_still_syncs_factory_on_client_access(self) -> None:
+    def test_copies_isolate_inner_client_and_metadata_cache(self) -> None:
         from dapr_agents.llm.dapr.chat import DaprChatClient
 
         meta_a = SimpleNamespace(
@@ -419,21 +420,74 @@ class TestDaprClientCachingAndFactorySync:
         meta_b = SimpleNamespace(
             registered_components=[], extended_metadata={"src": "b"}
         )
-        grpc_a = _make_fake_grpc_client(metadata=meta_a)
-        grpc_b = _make_fake_grpc_client(metadata=meta_b)
-
-        chat = DaprChatClient(
-            component_name="conversation",
-            client_factory=lambda: grpc_a,
+        meta_c = SimpleNamespace(
+            registered_components=[], extended_metadata={"src": "c"}
         )
-        inner = chat.client
-        assert chat.client.get_metadata() is meta_a
+        grpc_a = _make_fake_grpc_client(metadata=meta_a, content="from-a")
+        grpc_b = _make_fake_grpc_client(metadata=meta_b, content="from-b")
+        grpc_c = _make_fake_grpc_client(metadata=meta_c, content="from-c")
 
-        object.__setattr__(chat, "client_factory", lambda: grpc_b)
-        assert chat.client is inner
-        assert chat.client.get_metadata() is meta_b
-        assert chat.client.get_metadata() is meta_b
+        def factory_a():
+            return grpc_a
+
+        def factory_b():
+            return grpc_b
+
+        def factory_c():
+            return grpc_c
+
+        original = DaprChatClient(
+            component_name="conversation",
+            client_factory=factory_a,
+        )
+        assert original.client.get_metadata() is meta_a
+        assert grpc_a.get_metadata.call_count == 1
+
+        # model_copy() with post-copy mutation must not touch the original wrapper/cache.
+        shallow = original.model_copy()
+        assert shallow.client is not original.client
+        shallow.client_factory = factory_b
+        assert shallow.client.get_metadata() is meta_b
+        assert original.client.get_metadata() is meta_a
+        assert grpc_a.get_metadata.call_count == 1
         assert grpc_b.get_metadata.call_count == 1
+
+        # model_copy(update=...) wires the updated factory into a fresh wrapper.
+        updated = original.model_copy(update={"client_factory": factory_c})
+        assert updated.client is not original.client
+        assert updated.client.get_metadata() is meta_c
+        assert original.client.get_metadata() is meta_a
+        assert grpc_a.get_metadata.call_count == 1
+        assert grpc_c.get_metadata.call_count == 1
+
+        # copy.copy(), copy.deepcopy(), and model_copy(deep=True) all rebuild _client
+        # independently without choking on the internal threading.Lock.
+        for cloned, expected_initial in (
+            (copy.copy(original), meta_a),
+            (copy.deepcopy(original), meta_a),
+            (original.model_copy(deep=True), meta_a),
+            (
+                original.model_copy(update={"client_factory": factory_b}, deep=True),
+                meta_b,
+            ),
+        ):
+            assert cloned.client is not original.client
+            assert cloned.client.get_metadata() is expected_initial
+            cloned.client_factory = factory_c
+            assert cloned.client.get_metadata() is meta_c
+
+        # Original still serves its cached metadata from factory_a with no extra fetch.
+        assert original.client.get_metadata() is meta_a
+        assert grpc_a.get_metadata.call_count == 4
+
+        # Direct copy/deepcopy of DaprInferenceClient also produces an independent wrapper.
+        direct_calls_before = grpc_a.get_metadata.call_count
+        for cloned_inf in (copy.copy(original.client), copy.deepcopy(original.client)):
+            assert cloned_inf is not original.client
+            cloned_inf.client_factory = factory_b
+            assert cloned_inf.get_metadata() is meta_b
+        assert original.client.get_metadata() is meta_a
+        assert grpc_a.get_metadata.call_count == direct_calls_before
 
     def test_direct_inference_client_factory_mutation_invalidates_cache(self) -> None:
         from dapr_agents.llm.dapr.client import DaprInferenceClient
@@ -516,8 +570,9 @@ class TestDaprClientCachingAndFactorySync:
 
         meta_1 = SimpleNamespace(registered_components=[], extended_metadata={"n": "1"})
         meta_2 = SimpleNamespace(registered_components=[], extended_metadata={"n": "2"})
+        meta_3 = SimpleNamespace(registered_components=[], extended_metadata={"n": "3"})
         grpc_client = _make_fake_grpc_client()
-        grpc_client.get_metadata.side_effect = [meta_1, meta_2]
+        grpc_client.get_metadata.side_effect = [meta_1, meta_2, meta_3]
 
         inf = DaprInferenceClient(
             client_factory=lambda: grpc_client,
@@ -525,8 +580,8 @@ class TestDaprClientCachingAndFactorySync:
         )
         assert inf.get_metadata() is meta_1
         assert inf.get_metadata() is meta_2
-        assert grpc_client.get_metadata.call_count == 2
-        assert inf._metadata_cache is None
+        assert inf.get_metadata() is meta_3
+        assert grpc_client.get_metadata.call_count == 3
 
     def test_failed_get_metadata_is_not_cached(self) -> None:
         from dapr_agents.llm.dapr.chat import DaprChatClient

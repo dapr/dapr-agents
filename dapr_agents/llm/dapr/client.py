@@ -15,7 +15,7 @@ from dapr_agents.types.llm import DaprInferenceClientConfig
 from dapr_agents.llm.base import LLMClientBase
 from dapr_agents.utils import DaprClientFactory, default_dapr_client_factory
 from dapr.clients.grpc import conversation as dapr_conversation
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Self, Tuple
 from pydantic import Field, model_validator
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Struct as GrpcStruct
@@ -62,6 +62,20 @@ class DaprInferenceClient:
                 self._client_factory = value
                 self._client_factory_version += 1
                 self._metadata_cache = None
+
+    def __copy__(self) -> "DaprInferenceClient":
+        return DaprInferenceClient(
+            client_factory=self._client_factory,
+            metadata_cache_ttl=self._metadata_cache_ttl,
+        )
+
+    def __deepcopy__(
+        self, memo: Optional[Dict[int, Any]] = None
+    ) -> "DaprInferenceClient":
+        return DaprInferenceClient(
+            client_factory=self._client_factory,
+            metadata_cache_ttl=self._metadata_cache_ttl,
+        )
 
     def _build_client(self):
         factory = self._client_factory or default_dapr_client_factory
@@ -263,6 +277,26 @@ class DaprInferenceClientBase(LLMClientBase):
             if isinstance(client, DaprInferenceClient):
                 client.client_factory = self.client_factory
 
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._client = copied.get_client()
+        return copied
+
+    def __deepcopy__(self, memo: Optional[Dict[int, Any]] = None) -> Self:
+        copied = super().__deepcopy__(memo=memo)
+        copied._client = copied.get_client()
+        return copied
+
+    def model_copy(
+        self,
+        *,
+        update: Optional[Mapping[str, Any]] = None,
+        deep: bool = False,
+    ) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._client = copied.get_client()
+        return copied
+
     def get_config(self) -> DaprInferenceClientConfig:
         """
         Returns the appropriate configuration for the Dapr Conversation API.
@@ -297,14 +331,6 @@ class DaprInferenceClientBase(LLMClientBase):
 
     @property
     def client(self) -> DaprInferenceClient:
-        # Keep ``client_factory`` synchronized even if mutated outside
-        # ``__setattr__`` (e.g. ``object.__setattr__``), without recreating the
-        # inner wrapper or discarding its TTL metadata cache.
-        if (
-            isinstance(self._client, DaprInferenceClient)
-            and self._client.client_factory is not self.client_factory
-        ):
-            self._client.client_factory = self.client_factory
         return self._client
 
 
