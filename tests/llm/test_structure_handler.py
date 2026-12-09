@@ -20,13 +20,16 @@ needs to surface enough context to diagnose without unwrapping multiple
 nested workflow activity errors.
 """
 
+from typing import Annotated, List, Optional, Union
 from unittest.mock import MagicMock
 
+import inspect
 import pytest
 from pydantic import BaseModel, Field
 
 from dapr_agents.llm.utils.structure import StructureHandler, _repair_json_content
 from dapr_agents.types.exceptions import StructureError
+from dapr_agents.workflow.utils.activities import validate_result
 
 
 def _message(content=None, tool_calls=None, refusal=None):
@@ -175,3 +178,158 @@ class TestValidateResponse:
         text = str(exc_info.value)
         assert "_SingleField" in text
         assert "not parseable as JSON" in text
+
+
+class _Alpha(BaseModel):
+    alpha: int = Field(...)
+
+
+class _Beta(BaseModel):
+    beta: str = Field(...)
+
+
+class _DefaultedBase(BaseModel):
+    x: int = 0
+
+
+class _DefaultedExtended(BaseModel):
+    x: int = 0
+    extra: str = "yes"
+
+
+class TestResolvePydanticModels:
+    def test_resolves_typing_and_pep604_unions(self):
+        assert StructureHandler.resolve_all_pydantic_models(Union[_Alpha, _Beta]) == [
+            _Alpha,
+            _Beta,
+        ]
+        assert StructureHandler.resolve_all_pydantic_models(_Alpha | _Beta) == [
+            _Alpha,
+            _Beta,
+        ]
+        assert StructureHandler.resolve_response_model(_Alpha | _Beta) is None
+
+    def test_resolves_optional_and_pep604_none_unions(self):
+        assert StructureHandler.resolve_all_pydantic_models(Optional[_Alpha]) == [
+            _Alpha
+        ]
+        assert StructureHandler.resolve_all_pydantic_models(_Alpha | None) == [_Alpha]
+        assert StructureHandler.resolve_response_model(_Alpha | None) is _Alpha
+
+    def test_resolves_annotated_and_nested_container_models(self):
+        assert (
+            StructureHandler.resolve_response_model(Annotated[_Alpha, "meta"] | None)
+            is _Alpha
+        )
+        assert (
+            StructureHandler.resolve_response_model(list[Annotated[_Alpha, "meta"]])
+            is _Alpha
+        )
+        assert StructureHandler.resolve_all_pydantic_models(list[_Alpha] | None) == [
+            _Alpha
+        ]
+
+
+class TestValidateAgainstSignature:
+    def test_union_falls_through_to_matching_second_model(self):
+        for expected in (Union[_Alpha, _Beta], _Alpha | _Beta):
+            assert StructureHandler.validate_against_signature(
+                {"beta": "hello"}, expected
+            ) == {"beta": "hello"}
+            assert StructureHandler.validate_against_signature(
+                '{"beta": "world"}', expected
+            ) == {"beta": "world"}
+
+    def test_union_prefers_exact_model_instance_match(self):
+        instance = _DefaultedExtended(x=5, extra="kept")
+        assert StructureHandler.validate_against_signature(
+            instance, _DefaultedBase | _DefaultedExtended
+        ) == {"x": 5, "extra": "kept"}
+
+    def test_single_model_accepts_model_instance_and_raises_type_error_on_invalid(self):
+        assert StructureHandler.validate_against_signature(_Alpha(alpha=7), _Alpha) == {
+            "alpha": 7
+        }
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature({"wrong": 1}, _Alpha)
+
+    def test_union_raises_type_error_when_all_models_fail(self):
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature(
+                {"neither": True}, Union[_Alpha, _Beta]
+            )
+
+    def test_optional_and_mixed_model_unions_accept_non_model_variants(self):
+        assert (
+            StructureHandler.validate_against_signature(None, Optional[_Alpha]) is None
+        )
+        assert StructureHandler.validate_against_signature(None, _Alpha | None) is None
+        assert StructureHandler.validate_against_signature(
+            {"alpha": 3}, _Alpha | None
+        ) == {"alpha": 3}
+        assert (
+            StructureHandler.validate_against_signature("plain text", _Alpha | str)
+            == "plain text"
+        )
+        assert StructureHandler.validate_against_signature(
+            '{"alpha": 9}', _Alpha | str
+        ) == {"alpha": 9}
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature(123, _Alpha | None)
+
+    def test_list_and_tuple_of_models_validate_each_item(self):
+        expected_list = [{"alpha": 1}, {"alpha": 2}]
+        assert (
+            StructureHandler.validate_against_signature(
+                [{"alpha": 1}, {"alpha": 2}], List[_Alpha]
+            )
+            == expected_list
+        )
+        assert (
+            StructureHandler.validate_against_signature(
+                [_Alpha(alpha=1), _Alpha(alpha=2)], list[_Alpha]
+            )
+            == expected_list
+        )
+        assert (
+            StructureHandler.validate_against_signature(
+                '```json\n[{"alpha": 1}, {"alpha": 2}]\n```', list[_Alpha]
+            )
+            == expected_list
+        )
+        assert StructureHandler.validate_against_signature(
+            [{"alpha": 1}], tuple[_Alpha, ...]
+        ) == [{"alpha": 1}]
+        assert StructureHandler.validate_against_signature([], list[_Alpha]) == []
+        assert (
+            StructureHandler.validate_against_signature(None, list[_Alpha] | None)
+            is None
+        )
+        assert StructureHandler.validate_against_signature(
+            [{"alpha": 4}], list[_Alpha] | None
+        ) == [{"alpha": 4}]
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature([{"wrong": 1}], list[_Alpha])
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature(123, list[_Alpha])
+
+    def test_pep604_primitive_union(self):
+        assert StructureHandler.validate_against_signature("hi", str | int) == "hi"
+        assert StructureHandler.validate_against_signature("42", int | str) == "42"
+        assert StructureHandler.validate_against_signature(42, str | int) == 42
+        with pytest.raises(TypeError):
+            StructureHandler.validate_against_signature(["bad"], str | int)
+
+    @pytest.mark.asyncio
+    async def test_activity_validate_result_with_union_optional_and_list_models(self):
+        def fn_union() -> _Alpha | _Beta: ...
+        def fn_opt() -> _Alpha | None: ...
+        def fn_list() -> list[_Alpha]: ...
+
+        assert await validate_result({"beta": "ok"}, inspect.signature(fn_union)) == {
+            "beta": "ok"
+        }
+        assert await validate_result(None, inspect.signature(fn_opt)) is None
+        assert await validate_result(
+            [_Alpha(alpha=10)], inspect.signature(fn_list)
+        ) == [{"alpha": 10}]
