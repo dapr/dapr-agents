@@ -22,7 +22,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 from dapr_agents.tool.utils.serialization import serialize_tool_result
 
@@ -335,7 +335,6 @@ class TestSerializeToolResult:
             "items": [
                 SlotItem(label="slot", when=date(2026, 12, 9), amount=Decimal("4.50")),
                 MockPydanticV1Model(name="v1", value=2),
-                MockObjectWithDict(name="obj", value=3),
             ],
             "pair": (MockPydanticV2Model(name="left", value=4), UUID(int=1)),
         }
@@ -345,13 +344,121 @@ class TestSerializeToolResult:
             "items": [
                 {"label": "slot", "when": "2026-12-09", "amount": "4.50"},
                 {"name": "v1", "value": 2},
-                {"name": "obj", "value": 3},
             ],
             "pair": [
                 {"name": "left", "value": 4},
                 "00000000-0000-0000-0000-000000000001",
             ],
         }
+
+    def test_serialize_nested_plain_objects_callables_and_modules_fall_back_to_str(
+        self,
+    ):
+        """Nested plain objects, callables, and modules are not expanded via __dict__."""
+
+        class SyntheticHandle:
+            def __init__(self) -> None:
+                self.label = "synthetic"
+                self._internal = "private-placeholder"
+
+            def __str__(self) -> str:
+                return "SyntheticHandle()"
+
+        class OuterRecord:
+            def __init__(self, handle: SyntheticHandle) -> None:
+                self.handle = handle
+
+            def __str__(self) -> str:
+                return "OuterRecord()"
+
+        def synthetic_callable() -> None:
+            return None
+
+        nested_payload = {"handle": SyntheticHandle()}
+        assert serialize_tool_result(nested_payload) == str(nested_payload)
+
+        nested_list_payload = [[SyntheticHandle()]]
+        assert serialize_tool_result(nested_list_payload) == str(nested_list_payload)
+
+        outer = OuterRecord(SyntheticHandle())
+        assert serialize_tool_result(outer) == "OuterRecord()"
+
+        assert serialize_tool_result(synthetic_callable) == str(synthetic_callable)
+        assert serialize_tool_result([synthetic_callable]) == str([synthetic_callable])
+        assert serialize_tool_result({"fn": synthetic_callable}) == str(
+            {"fn": synthetic_callable}
+        )
+        assert serialize_tool_result(json) == str(json)
+        assert serialize_tool_result([json]) == str([json])
+
+    def test_serialize_dict_with_non_string_keys(self):
+        """Dict keys of UUID, date/datetime/time, Decimal, Path, and Enum normalize to JSON keys."""
+
+        class LabelKey(Enum):
+            ALPHA = "alpha"
+
+        class CodeKey(Enum):
+            TWO = 2
+
+        uid = UUID("12345678-1234-5678-1234-567812345678")
+        payload = {
+            uid: "by-uuid",
+            date(2026, 12, 9): "by-date",
+            datetime(2026, 12, 9, 8, 30, tzinfo=timezone.utc): "by-datetime",
+            time(9, 15): "by-time",
+            Decimal("12.34"): "by-decimal",
+            Path("/tmp/item"): "by-path",
+            LabelKey.ALPHA: "by-str-enum",
+            CodeKey.TWO: "by-int-enum",
+            10: "by-int",
+            True: "by-bool",
+            None: "by-none",
+        }
+        parsed = json.loads(serialize_tool_result(payload))
+        assert parsed == {
+            "12345678-1234-5678-1234-567812345678": "by-uuid",
+            "2026-12-09": "by-date",
+            "2026-12-09T08:30:00+00:00": "by-datetime",
+            "09:15:00": "by-time",
+            "12.34": "by-decimal",
+            "/tmp/item": "by-path",
+            "alpha": "by-str-enum",
+            "2": "by-int-enum",
+            "10": "by-int",
+            "true": "by-bool",
+            "null": "by-none",
+        }
+
+        # Truly unsupported keys (e.g. tuples) still fall back to str().
+        unsupported_key_dict = {("a", "b"): 1}
+        assert serialize_tool_result(unsupported_key_dict) == str(unsupported_key_dict)
+
+    def test_serialize_pydantic_v2_no_arg_mock_and_serializer_type_error(self):
+        """Zero-arg model_dump mocks work without masking real serializer TypeErrors."""
+
+        class ZeroArgModelDumpMock:
+            def model_dump(self):
+                return {"ok": True, "when": date(2026, 12, 9)}
+
+        assert json.loads(serialize_tool_result(ZeroArgModelDumpMock())) == {
+            "ok": True,
+            "when": "2026-12-09",
+        }
+
+        calls = 0
+
+        class FailingSerializerModel(BaseModel):
+            value: int
+
+            @field_serializer("value")
+            def _fail(self, _value: int) -> str:
+                nonlocal calls
+                calls += 1
+                raise TypeError("custom serializer failed")
+
+        failing = FailingSerializerModel(value=1)
+        assert serialize_tool_result(failing) == str(failing)
+        assert calls == 1
 
     def test_serialize_shared_non_cyclic_references_and_circular_fallback(self):
         """Shared DAG references serialize normally; true reference cycles fall back to str()."""

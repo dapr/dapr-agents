@@ -13,13 +13,17 @@
 
 """Utility functions for serializing tool execution results."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import dataclasses
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
+import inspect
 import json
 import logging
 from pathlib import Path
+import types
 from typing import Any
 from uuid import UUID
 
@@ -93,18 +97,74 @@ def _unwrap_mcp_call_tool_result(result: Any) -> Any:
     return json.dumps(content)
 
 
-def _dump_pydantic_v2(value: Any) -> Any:
-    """Dump a Pydantic v2 model in JSON mode, falling back for custom mocks."""
+@contextmanager
+def _guard(value: Any, seen: set[int]) -> Iterator[None]:
+    """Guard recursive conversion against reference cycles while allowing DAG reuse."""
+    obj_id = id(value)
+    if obj_id in seen:
+        raise ValueError("Circular reference detected")
+    seen.add(obj_id)
     try:
+        yield
+    finally:
+        seen.remove(obj_id)
+
+
+def _supports_mode_kwarg(func: Any) -> bool:
+    """Return True when *func* accepts a ``mode`` keyword argument."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        (
+            param.name == "mode"
+            and param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params
+    )
+
+
+def _dump_pydantic_v2(value: Any) -> Any:
+    """Dump a Pydantic v2 model in JSON mode, falling back when ``mode`` is unsupported."""
+    if _supports_mode_kwarg(value.model_dump):
         return value.model_dump(mode="json")
-    except TypeError:
-        return value.model_dump()
+    return value.model_dump()
 
 
-def _to_jsonable(value: Any, _seen: set[int]) -> Any:
+def _to_jsonable_key(key: Any) -> Any:
+    """Normalize JSON-compatible dict keys, including Enum and common stdlib types."""
+    if isinstance(key, Enum):
+        return _to_jsonable_key(key.value)
+    if key is None or isinstance(key, (bool, int, float, str)):
+        return key
+    if isinstance(key, (datetime, date, time)):
+        return key.isoformat()
+    if isinstance(key, (UUID, Path, Decimal)):
+        return str(key)
+    return key
+
+
+def _to_jsonable(
+    value: Any,
+    _seen: set[int],
+    *,
+    _depth: int = 0,
+    _allow_dunder_dict: bool = True,
+) -> Any:
     """Recursively convert tool results into JSON-serializable structures."""
     if isinstance(value, Enum):
-        return _to_jsonable(value.value, _seen)
+        return _to_jsonable(
+            value.value,
+            _seen,
+            _depth=_depth,
+            _allow_dunder_dict=False,
+        )
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (datetime, date, time)):
@@ -113,68 +173,71 @@ def _to_jsonable(value: Any, _seen: set[int]) -> Any:
         return str(value)
 
     if isinstance(value, (list, tuple)):
-        obj_id = id(value)
-        if obj_id in _seen:
-            raise ValueError("Circular reference detected")
-        _seen.add(obj_id)
-        try:
-            return [_to_jsonable(item, _seen) for item in value]
-        finally:
-            _seen.remove(obj_id)
+        # Preserve legacy __dict__ fallback for direct elements of a top-level list
+        # without expanding arbitrary nested objects deeper in containers.
+        item_allow_dunder_dict = _depth == 0 and isinstance(value, list)
+        with _guard(value, _seen):
+            return [
+                _to_jsonable(
+                    item,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=item_allow_dunder_dict,
+                )
+                for item in value
+            ]
 
     if isinstance(value, dict):
-        obj_id = id(value)
-        if obj_id in _seen:
-            raise ValueError("Circular reference detected")
-        _seen.add(obj_id)
-        try:
-            return {k: _to_jsonable(v, _seen) for k, v in value.items()}
-        finally:
-            _seen.remove(obj_id)
+        with _guard(value, _seen):
+            return {
+                _to_jsonable_key(k): _to_jsonable(
+                    v,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
+                for k, v in value.items()
+            }
 
-    if not isinstance(value, type):
+    if not isinstance(value, (type, types.ModuleType)):
         if hasattr(value, "model_dump") and callable(value.model_dump):
-            obj_id = id(value)
-            if obj_id in _seen:
-                raise ValueError("Circular reference detected")
-            _seen.add(obj_id)
-            try:
-                return _to_jsonable(_dump_pydantic_v2(value), _seen)
-            finally:
-                _seen.remove(obj_id)
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    _dump_pydantic_v2(value),
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
 
         if hasattr(value, "dict") and callable(value.dict):
-            obj_id = id(value)
-            if obj_id in _seen:
-                raise ValueError("Circular reference detected")
-            _seen.add(obj_id)
-            try:
-                return _to_jsonable(value.dict(), _seen)
-            finally:
-                _seen.remove(obj_id)
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    value.dict(),
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
 
         if dataclasses.is_dataclass(value):
-            obj_id = id(value)
-            if obj_id in _seen:
-                raise ValueError("Circular reference detected")
-            _seen.add(obj_id)
-            try:
+            with _guard(value, _seen):
                 return {
-                    f.name: _to_jsonable(getattr(value, f.name), _seen)
+                    f.name: _to_jsonable(
+                        getattr(value, f.name),
+                        _seen,
+                        _depth=_depth + 1,
+                        _allow_dunder_dict=False,
+                    )
                     for f in dataclasses.fields(value)
                 }
-            finally:
-                _seen.remove(obj_id)
 
-        if hasattr(value, "__dict__"):
-            obj_id = id(value)
-            if obj_id in _seen:
-                raise ValueError("Circular reference detected")
-            _seen.add(obj_id)
-            try:
-                return _to_jsonable(value.__dict__, _seen)
-            finally:
-                _seen.remove(obj_id)
+        if _allow_dunder_dict and not callable(value) and hasattr(value, "__dict__"):
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    value.__dict__,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
 
     return value
 
@@ -188,8 +251,9 @@ def serialize_tool_result(result: Any) -> str:
     - Strings (returned as-is)
     - Pydantic models (via model_dump(mode="json") / dict()), including nested in containers
     - Dataclasses (including slotted dataclasses) and common stdlib types
-      (datetime, date, time, UUID, Path, Decimal, Enum)
-    - Objects with __dict__
+      (datetime, date, time, UUID, Path, Decimal, Enum), including as dict keys
+    - Plain objects with __dict__ (top-level or direct elements of a top-level list;
+      nested plain objects, callables, and modules fall back to str())
     - JSON-serializable primitives
 
     Args:
