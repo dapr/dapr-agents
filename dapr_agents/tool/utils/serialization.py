@@ -29,7 +29,7 @@ from uuid import UUID
 
 logger = logging.getLogger(__name__)
 
-_MAX_SERIALIZATION_DEPTH = 64
+_MAX_SERIALIZATION_DEPTH = 256
 
 
 def _extract_text_from_content_block(item: Any) -> str:
@@ -140,11 +140,19 @@ def _dump_pydantic_v2(value: Any) -> Any:
 
 
 def _to_jsonable_key(key: Any) -> Any:
-    """Normalize JSON-compatible dict keys, including Enum and common stdlib types."""
+    """Normalize JSON-compatible dict keys to their final JSON string form."""
     if isinstance(key, Enum):
         return _to_jsonable_key(key.value)
-    if key is None or isinstance(key, (bool, int, float, str)):
+    if isinstance(key, str):
         return key
+    if key is None:
+        return "null"
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if isinstance(key, int):
+        return str(key)
+    if isinstance(key, float):
+        return json.dumps(key)
     if isinstance(key, (datetime, date, time)):
         return key.isoformat()
     if isinstance(key, (UUID, Path, Decimal)):

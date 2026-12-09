@@ -25,7 +25,10 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel, field_serializer
 
-from dapr_agents.tool.utils.serialization import serialize_tool_result
+from dapr_agents.tool.utils.serialization import (
+    _MAX_SERIALIZATION_DEPTH,
+    serialize_tool_result,
+)
 
 
 class MockPydanticV2Model(BaseModel):
@@ -434,22 +437,45 @@ class TestSerializeToolResult:
         unsupported_key_dict = {("a", "b"): 1}
         assert serialize_tool_result(unsupported_key_dict) == str(unsupported_key_dict)
 
-        # Distinct keys that collide after normalization fall back to str() rather than dropping data.
+        # Distinct keys that collide in their final JSON key form fall back to str()
+        # rather than silently dropping entries or emitting duplicate JSON keys.
         enum_collision = {LabelKey.ALPHA: "from-enum", "alpha": "from-str"}
         assert serialize_tool_result(enum_collision) == str(enum_collision)
 
         path_collision = {Path("a"): 1, "a": 2}
         assert serialize_tool_result(path_collision) == str(path_collision)
 
+        int_str_collision = {10: 1, "10": 2}
+        assert serialize_tool_result(int_str_collision) == str(int_str_collision)
+
+        bool_str_collision = {True: 1, "true": 2}
+        assert serialize_tool_result(bool_str_collision) == str(bool_str_collision)
+
+        none_str_collision = {None: 1, "null": 2}
+        assert serialize_tool_result(none_str_collision) == str(none_str_collision)
+
     def test_serialize_magic_mock_and_deep_nesting_fall_back_without_recursion_error(
         self,
     ):
-        """Self-generating mocks (e.g. MagicMock) and overly deep structures fall back cleanly to str()."""
+        """Self-generating mocks (e.g. MagicMock) and structures past the depth cap fall back to str()."""
         mock = MagicMock()
         assert serialize_tool_result(mock) == str(mock)
 
         nested_mock = {"mock": MagicMock()}
         assert serialize_tool_result(nested_mock) == str(nested_mock)
+
+        def make_nested_dict(depth: int) -> dict:
+            node: dict = {"leaf": 1}
+            for _ in range(depth - 1):
+                node = {"child": node}
+            return node
+
+        # Just under the cap serializes cleanly to JSON; just over falls back to str().
+        within_limit = make_nested_dict(_MAX_SERIALIZATION_DEPTH)
+        assert json.loads(serialize_tool_result(within_limit)) == within_limit
+
+        over_limit = make_nested_dict(_MAX_SERIALIZATION_DEPTH + 1)
+        assert serialize_tool_result(over_limit) == str(over_limit)
 
     def test_serialize_pydantic_v2_no_arg_mock_and_serializer_type_error(self):
         """Zero-arg model_dump mocks work without masking real serializer TypeErrors."""
