@@ -135,6 +135,20 @@ class StructureHandler:
         origin = get_origin(tp)
         args = get_args(tp)
 
+        # Unwrap Optional[Iterable[BaseModel]] / Iterable[BaseModel] | None so
+        # request generation wraps the inner iterable instead of losing container info.
+        if origin in UNION_ORIGINS:
+            non_none = [
+                StructureHandler.unwrap_annotated_type(arg)
+                for arg in args
+                if StructureHandler.unwrap_annotated_type(arg) is not type(None)
+            ]
+            if len(non_none) == 1:
+                normalized = StructureHandler.normalize_iterable_format(non_none[0])
+                if normalized is not non_none[0]:
+                    return normalized
+                return tp
+
         if origin in (list, List, tuple, Iterable) and args:
             if origin is tuple and len(args) > 1 and args[1] is not Ellipsis:
                 return tp
@@ -678,7 +692,17 @@ class StructureHandler:
 
         if origin in UNION_ORIGINS:
             for arg in args:
-                models.extend(StructureHandler.resolve_all_pydantic_models(arg))
+                unwrapped = StructureHandler.unwrap_annotated_type(arg)
+                if isinstance(unwrapped, type):
+                    try:
+                        if issubclass(unwrapped, BaseModel):
+                            models.append(unwrapped)
+                    except TypeError:
+                        continue
+                elif get_origin(unwrapped) in UNION_ORIGINS:
+                    models.extend(
+                        StructureHandler.resolve_all_pydantic_models(unwrapped)
+                    )
 
         return list(dict.fromkeys(models))
 
@@ -764,6 +788,25 @@ class StructureHandler:
         return validated_items
 
     @staticmethod
+    def _variant_label(variant: Any) -> str:
+        if isinstance(variant, type) and get_origin(variant) is None:
+            return variant.__name__
+        return str(variant)
+
+    @staticmethod
+    def _flatten_union_variants(args: tuple[Any, ...]) -> List[Any]:
+        flattened: List[Any] = []
+        for arg in args:
+            unwrapped = StructureHandler.unwrap_annotated_type(arg)
+            if get_origin(unwrapped) in UNION_ORIGINS:
+                flattened.extend(
+                    StructureHandler._flatten_union_variants(get_args(unwrapped))
+                )
+            else:
+                flattened.append(unwrapped)
+        return flattened
+
+    @staticmethod
     def validate_against_signature(result: Any, expected_type: Any) -> Any:
         """
         Validates a result against an expected return annotation type.
@@ -774,6 +817,17 @@ class StructureHandler:
         - Union[BaseModel, ...] / Optional[BaseModel] / PEP 604 `A | B`
         - Primitives (int, str, bool, etc.)
         - Dict[str, Any], List[Dict[str, Any]]
+
+        Union precedence:
+        1. Exact `BaseModel` instance match, then subclass `BaseModel` match.
+        2. `None` when `None` is a member of the union.
+        3. Pydantic model / model-sequence variants (regardless of declaration
+           order, since upstream `convert_result()` passes LLM outputs as JSON
+           strings or dumped dicts that still need model validation; configure
+           `ConfigDict(extra="forbid")` on a model if extra keys should fall
+           through to a `dict` variant).
+        4. Direct runtime `isinstance` matches on non-model variants, then
+           `TypeAdapter` coercion.
 
         Returns:
             Any: The validated and possibly transformed result (e.g., model_dump()).
@@ -788,9 +842,7 @@ class StructureHandler:
 
         # Handle typing.Union, Optional, and PEP 604 `A | B`
         if origin in UNION_ORIGINS:
-            unwrapped_args = [
-                StructureHandler.unwrap_annotated_type(arg) for arg in args
-            ]
+            unwrapped_args = StructureHandler._flatten_union_variants(args)
 
             # Prefer an exact BaseModel instance match before structural coercion
             # so a sibling/subclass with extra fields is not narrowed by an earlier variant.
@@ -810,6 +862,9 @@ class StructureHandler:
                     ):
                         return result.model_dump()
 
+            if result is None and type(None) in unwrapped_args:
+                return None
+
             model_variants: List[Any] = []
             other_variants: List[Any] = []
             for variant in unwrapped_args:
@@ -818,19 +873,20 @@ class StructureHandler:
                 else:
                     other_variants.append(variant)
 
+            # Try Pydantic model variants before non-model runtime checks because
+            # LLM outputs arrive from convert_result() as JSON strings or dicts
+            # and must still coerce into model variants regardless of union order.
             errors: Dict[str, Exception] = {}
             for variant in model_variants:
                 try:
                     return StructureHandler.validate_against_signature(result, variant)
                 except (ValidationError, StructureError, TypeError) as e:
-                    errors[getattr(variant, "__name__", str(variant))] = e
+                    errors[StructureHandler._variant_label(variant)] = e
 
             # Check direct runtime type matches before TypeAdapter coercion
             # so e.g. "42" matches `str` in `int | str` instead of coercing to int.
             for variant in other_variants:
                 if variant is type(None):
-                    if result is None:
-                        return None
                     continue
                 if isinstance(variant, type) and isinstance(result, variant):
                     return result
@@ -841,7 +897,7 @@ class StructureHandler:
                 try:
                     return StructureHandler.validate_against_signature(result, variant)
                 except (ValidationError, StructureError, TypeError) as e:
-                    errors[getattr(variant, "__name__", str(variant))] = e
+                    errors[StructureHandler._variant_label(variant)] = e
 
             error_details = "\n".join(
                 f"{variant}: {error}" for variant, error in errors.items()

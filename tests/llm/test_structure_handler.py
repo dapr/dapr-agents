@@ -20,12 +20,12 @@ needs to surface enough context to diagnose without unwrapping multiple
 nested workflow activity errors.
 """
 
-from typing import Annotated, List, Optional, Union
+from typing import Annotated, Any, List, Optional, Union
 from unittest.mock import MagicMock
 
 import inspect
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from dapr_agents.llm.utils.structure import StructureHandler, _repair_json_content
 from dapr_agents.types.exceptions import StructureError
@@ -184,6 +184,11 @@ class _Alpha(BaseModel):
     alpha: int = Field(...)
 
 
+class _StrictAlpha(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    alpha: int = Field(...)
+
+
 class _Beta(BaseModel):
     beta: str = Field(...)
 
@@ -225,9 +230,30 @@ class TestResolvePydanticModels:
             StructureHandler.resolve_response_model(list[Annotated[_Alpha, "meta"]])
             is _Alpha
         )
-        assert StructureHandler.resolve_all_pydantic_models(list[_Alpha] | None) == [
-            _Alpha
-        ]
+        # Union-wrapped containers are not flattened to a bare element model so
+        # callers like resolve_response_model do not lose list container info.
+        assert StructureHandler.resolve_all_pydantic_models(list[_Alpha] | None) == []
+        assert StructureHandler.resolve_response_model(Optional[list[_Alpha]]) is None
+
+    def test_generate_request_wraps_optional_list_of_models_as_iterable_schema(self):
+        for annotation in (Optional[list[_Alpha]], list[_Alpha] | None):
+            fc_params = StructureHandler.generate_request(
+                annotation, "openai", structured_mode="function_call"
+            )
+            fn = fc_params["tools"][0]["function"]
+            assert fn["name"] == "Iterable_Alpha"
+            assert fn["parameters"]["properties"]["objects"]["type"] == "array"
+
+            json_params = StructureHandler.generate_request(
+                annotation, "openai", structured_mode="json"
+            )
+            schema = json_params["response_format"]["json_schema"]["schema"]
+            assert schema["properties"]["objects"]["type"] == "array"
+
+        with pytest.raises(TypeError):
+            StructureHandler.generate_request(
+                list[_Alpha] | str, "openai", structured_mode="function_call"
+            )
 
 
 class TestValidateAgainstSignature:
@@ -258,6 +284,32 @@ class TestValidateAgainstSignature:
             StructureHandler.validate_against_signature(
                 {"neither": True}, Union[_Alpha, _Beta]
             )
+
+    def test_union_error_preserves_distinct_generic_variant_keys(self):
+        with pytest.raises(TypeError) as exc_info:
+            StructureHandler.validate_against_signature(
+                "not a list", list[_Alpha] | list[_Beta]
+            )
+        message = str(exc_info.value)
+        assert "_Alpha" in message
+        assert "_Beta" in message
+
+    def test_union_model_precedence_over_str_and_dict_regardless_of_order(self):
+        # Models are tried before str/dict so JSON strings and dumped dicts from
+        # convert_result() still validate into Pydantic models regardless of order.
+        assert StructureHandler.validate_against_signature(
+            '{"alpha": 9}', str | _Alpha
+        ) == {"alpha": 9}
+        assert (
+            StructureHandler.validate_against_signature("plain text", str | _Alpha)
+            == "plain text"
+        )
+        assert StructureHandler.validate_against_signature(
+            {"alpha": 1, "other": 2}, dict[str, Any] | _Alpha
+        ) == {"alpha": 1}
+        assert StructureHandler.validate_against_signature(
+            {"alpha": 1, "other": 2}, dict[str, Any] | _StrictAlpha
+        ) == {"alpha": 1, "other": 2}
 
     def test_optional_and_mixed_model_unions_accept_non_model_variants(self):
         assert (
