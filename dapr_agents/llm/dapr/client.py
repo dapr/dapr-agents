@@ -42,7 +42,8 @@ class DaprInferenceClient:
         # No persistent client — build per-call via the factory (lets callers
         # inject a per-agent gRPC client, e.g. custom inbound-message limits;
         # falls back to the process-default factory).
-        self.client_factory = client_factory
+        self._client_factory = client_factory
+        self._client_factory_version = 0
         # Cached sidecar metadata (timestamp, value). Guarded by a lock so
         # concurrent ``generate()`` calls race safely; the TTL
         # (``metadata_cache_ttl``) bounds staleness.
@@ -50,8 +51,20 @@ class DaprInferenceClient:
         self._metadata_cache: Optional[Tuple[float, Any]] = None
         self._metadata_cache_lock = threading.Lock()
 
+    @property
+    def client_factory(self) -> Optional[DaprClientFactory]:
+        return self._client_factory
+
+    @client_factory.setter
+    def client_factory(self, value: Optional[DaprClientFactory]) -> None:
+        with self._metadata_cache_lock:
+            if self._client_factory is not value:
+                self._client_factory = value
+                self._client_factory_version += 1
+                self._metadata_cache = None
+
     def _build_client(self):
-        factory = self.client_factory or default_dapr_client_factory
+        factory = self._client_factory or default_dapr_client_factory
         return factory()
 
     def get_metadata(self):
@@ -69,13 +82,16 @@ class DaprInferenceClient:
         """
         now = time.monotonic()
         with self._metadata_cache_lock:
+            version = self._client_factory_version
             cached = self._metadata_cache
         if cached is not None and (now - cached[0]) < self._metadata_cache_ttl:
             return cached[1]
         with self._build_client() as client:
             value = client.get_metadata()
-        with self._metadata_cache_lock:
-            self._metadata_cache = (time.monotonic(), value)
+        if self._metadata_cache_ttl > 0:
+            with self._metadata_cache_lock:
+                if self._client_factory_version == version:
+                    self._metadata_cache = (time.monotonic(), value)
         return value
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -233,11 +249,19 @@ class DaprInferenceClientBase(LLMClientBase):
         """
         self._provider = "dapr"
 
-        # Set up the private config attribute. The ``client`` property below
-        # constructs a fresh inference wrapper per access, so we deliberately do
-        # not cache one on ``self._client``.
+        # Set up the private config and client attributes. Caching the inner
+        # wrapper preserves its TTL metadata cache across ``generate()`` calls
+        # while keeping ``client_factory`` synchronized on mutation.
         self._config = self.get_config()
+        self._client = self.get_client()
         return super().model_post_init(__context)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "client_factory":
+            client = getattr(self, "_client", None)
+            if isinstance(client, DaprInferenceClient):
+                client.client_factory = self.client_factory
 
     def get_config(self) -> DaprInferenceClientConfig:
         """
@@ -273,9 +297,15 @@ class DaprInferenceClientBase(LLMClientBase):
 
     @property
     def client(self) -> DaprInferenceClient:
-        # Build a fresh wrapper so that updates to ``self.client_factory`` are
-        # observed on the next call without needing a manual refresh.
-        return self.get_client()
+        # Keep ``client_factory`` synchronized even if mutated outside
+        # ``__setattr__`` (e.g. ``object.__setattr__``), without recreating the
+        # inner wrapper or discarding its TTL metadata cache.
+        if (
+            isinstance(self._client, DaprInferenceClient)
+            and self._client.client_factory is not self.client_factory
+        ):
+            self._client.client_factory = self.client_factory
+        return self._client
 
 
 #: OpenAI-style usage fields mirrored from the Alpha2 SDK dataclasses
