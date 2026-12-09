@@ -13,7 +13,13 @@
 
 """Tests for tool result serialization utilities."""
 
+from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from enum import Enum
 import json
+from pathlib import Path
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
@@ -279,6 +285,112 @@ class TestSerializeToolResult:
         flights = [Flight(airline="SkyHigh", price=450.0)]
         serialized = serialize_tool_result(flights)
         assert json.loads(serialized) == [{"airline": "SkyHigh", "price": 450.0}]
+
+    def test_serialize_pydantic_v2_with_stdlib_types(self):
+        """Pydantic v2 models with datetime/UUID/Decimal/Path/Enum serialize as JSON."""
+
+        class Status(Enum):
+            READY = "ready"
+
+        class Order(BaseModel):
+            id: UUID
+            created_at: datetime
+            delivery_date: date
+            cutoff: time
+            total: Decimal
+            receipt: Path
+            status: Status
+
+        order = Order(
+            id=UUID("12345678-1234-5678-1234-567812345678"),
+            created_at=datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc),
+            delivery_date=date(2026, 12, 10),
+            cutoff=time(17, 30),
+            total=Decimal("19.95"),
+            receipt=Path("/tmp/receipt.pdf"),
+            status=Status.READY,
+        )
+        parsed = json.loads(serialize_tool_result(order))
+        assert parsed == {
+            "id": "12345678-1234-5678-1234-567812345678",
+            "created_at": "2026-12-09T08:00:00Z",
+            "delivery_date": "2026-12-10",
+            "cutoff": "17:30:00",
+            "total": "19.95",
+            "receipt": "/tmp/receipt.pdf",
+            "status": "ready",
+        }
+
+    def test_serialize_nested_models_and_slotted_dataclasses_in_containers(self):
+        """Models, slotted dataclasses, tuples, and stdlib values inside dicts/lists serialize to JSON."""
+
+        @dataclass(slots=True)
+        class SlotItem:
+            label: str
+            when: date
+            amount: Decimal
+
+        payload = {
+            "primary": MockPydanticV2Model(name="alpha", value=1),
+            "items": [
+                SlotItem(label="slot", when=date(2026, 12, 9), amount=Decimal("4.50")),
+                MockPydanticV1Model(name="v1", value=2),
+                MockObjectWithDict(name="obj", value=3),
+            ],
+            "pair": (MockPydanticV2Model(name="left", value=4), UUID(int=1)),
+        }
+        parsed = json.loads(serialize_tool_result(payload))
+        assert parsed == {
+            "primary": {"name": "alpha", "value": 1},
+            "items": [
+                {"label": "slot", "when": "2026-12-09", "amount": "4.50"},
+                {"name": "v1", "value": 2},
+                {"name": "obj", "value": 3},
+            ],
+            "pair": [
+                {"name": "left", "value": 4},
+                "00000000-0000-0000-0000-000000000001",
+            ],
+        }
+
+    def test_serialize_shared_non_cyclic_references_and_circular_fallback(self):
+        """Shared DAG references serialize normally; true reference cycles fall back to str()."""
+        shared = MockPydanticV2Model(name="shared", value=7)
+        dag = {"first": shared, "second": shared}
+        assert json.loads(serialize_tool_result(dag)) == {
+            "first": {"name": "shared", "value": 7},
+            "second": {"name": "shared", "value": 7},
+        }
+
+        cyclic: dict = {}
+        cyclic["self"] = cyclic
+        assert serialize_tool_result(cyclic) == str(cyclic)
+
+    def test_serialize_class_object_falls_back_to_str(self):
+        """Passing a class object falls back to str() instead of calling unbound methods."""
+        assert serialize_tool_result(MockPydanticV2Model) == str(MockPydanticV2Model)
+
+    def test_unwrap_double_json_encoded_mcp_call_tool_result(self):
+        """Double-JSON-encoded MCP CallToolResult envelopes unwrap cleanly."""
+        envelope = {
+            "isError": False,
+            "content": [{"type": "text", "text": "sunny, 72F"}],
+        }
+        double_encoded = json.dumps(json.dumps(envelope))
+        assert serialize_tool_result(double_encoded) == "sunny, 72F"
+
+        err_envelope = {
+            "isError": True,
+            "content": [{"type": "text", "text": "backend timeout"}],
+        }
+        assert (
+            serialize_tool_result(json.dumps(json.dumps(err_envelope)))
+            == "Error: backend timeout"
+        )
+
+        # Non-MCP double-encoded JSON strings must remain untouched.
+        plain_double = json.dumps(json.dumps({"result": "ok"}))
+        assert serialize_tool_result(plain_double) == plain_double
 
 
 if __name__ == "__main__":

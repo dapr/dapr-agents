@@ -13,9 +13,15 @@
 
 """Utility functions for serializing tool execution results."""
 
+import dataclasses
+from datetime import date, datetime, time
+from decimal import Decimal
+from enum import Enum
 import json
 import logging
+from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +60,7 @@ def _unwrap_mcp_call_tool_result(result: Any) -> Any:
         if isinstance(parsed, str):
             try:
                 decoded = json.loads(parsed)
-                if isinstance(decoded, dict):
+                if isinstance(decoded, (dict, str)):
                     parsed = decoded
                 else:
                     break
@@ -87,15 +93,102 @@ def _unwrap_mcp_call_tool_result(result: Any) -> Any:
     return json.dumps(content)
 
 
+def _dump_pydantic_v2(value: Any) -> Any:
+    """Dump a Pydantic v2 model in JSON mode, falling back for custom mocks."""
+    try:
+        return value.model_dump(mode="json")
+    except TypeError:
+        return value.model_dump()
+
+
+def _to_jsonable(value: Any, _seen: set[int]) -> Any:
+    """Recursively convert tool results into JSON-serializable structures."""
+    if isinstance(value, Enum):
+        return _to_jsonable(value.value, _seen)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, (UUID, Path, Decimal)):
+        return str(value)
+
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise ValueError("Circular reference detected")
+        _seen.add(obj_id)
+        try:
+            return [_to_jsonable(item, _seen) for item in value]
+        finally:
+            _seen.remove(obj_id)
+
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise ValueError("Circular reference detected")
+        _seen.add(obj_id)
+        try:
+            return {k: _to_jsonable(v, _seen) for k, v in value.items()}
+        finally:
+            _seen.remove(obj_id)
+
+    if not isinstance(value, type):
+        if hasattr(value, "model_dump") and callable(value.model_dump):
+            obj_id = id(value)
+            if obj_id in _seen:
+                raise ValueError("Circular reference detected")
+            _seen.add(obj_id)
+            try:
+                return _to_jsonable(_dump_pydantic_v2(value), _seen)
+            finally:
+                _seen.remove(obj_id)
+
+        if hasattr(value, "dict") and callable(value.dict):
+            obj_id = id(value)
+            if obj_id in _seen:
+                raise ValueError("Circular reference detected")
+            _seen.add(obj_id)
+            try:
+                return _to_jsonable(value.dict(), _seen)
+            finally:
+                _seen.remove(obj_id)
+
+        if dataclasses.is_dataclass(value):
+            obj_id = id(value)
+            if obj_id in _seen:
+                raise ValueError("Circular reference detected")
+            _seen.add(obj_id)
+            try:
+                return {
+                    f.name: _to_jsonable(getattr(value, f.name), _seen)
+                    for f in dataclasses.fields(value)
+                }
+            finally:
+                _seen.remove(obj_id)
+
+        if hasattr(value, "__dict__"):
+            obj_id = id(value)
+            if obj_id in _seen:
+                raise ValueError("Circular reference detected")
+            _seen.add(obj_id)
+            try:
+                return _to_jsonable(value.__dict__, _seen)
+            finally:
+                _seen.remove(obj_id)
+
+    return value
+
+
 def serialize_tool_result(result: Any) -> str:
     """
     Serialize a tool execution result to a JSON string.
 
     Handles various data types including:
-    - MCP CallToolResult envelopes (unwrapped to text)
+    - MCP CallToolResult envelopes (unwrapped to text, including double-encoded JSON)
     - Strings (returned as-is)
-    - Pydantic models (via model_dump)
-    - Lists of Pydantic models
+    - Pydantic models (via model_dump(mode="json") / dict()), including nested in containers
+    - Dataclasses (including slotted dataclasses) and common stdlib types
+      (datetime, date, time, UUID, Path, Decimal, Enum)
     - Objects with __dict__
     - JSON-serializable primitives
 
@@ -135,39 +228,7 @@ def serialize_tool_result(result: Any) -> str:
         return result
 
     try:
-        # Handle lists of objects (most common case for collections)
-        if isinstance(result, list):
-            serialized_list = []
-            for item in result:
-                if hasattr(item, "model_dump"):
-                    # Pydantic v2 models
-                    serialized_list.append(item.model_dump())
-                elif hasattr(item, "dict") and callable(item.dict):
-                    # Pydantic v1 models (fallback)
-                    serialized_list.append(item.dict())
-                elif hasattr(item, "__dict__"):
-                    # Regular objects with __dict__
-                    serialized_list.append(item.__dict__)
-                else:
-                    # Primitive types or already serializable
-                    serialized_list.append(item)
-            return json.dumps(serialized_list)
-
-        # Handle single Pydantic models
-        if hasattr(result, "model_dump"):
-            return json.dumps(result.model_dump())
-
-        # Fallback for Pydantic v1
-        if hasattr(result, "dict") and callable(result.dict):
-            return json.dumps(result.dict())
-
-        # Handle objects with __dict__
-        if hasattr(result, "__dict__"):
-            return json.dumps(result.__dict__)
-
-        # Try direct JSON serialization for primitives, dicts, lists, etc.
-        return json.dumps(result)
-
+        return json.dumps(_to_jsonable(result, set()))
     except (TypeError, ValueError):
         # Final fallback: convert to string
         # This handles non-JSON-serializable objects gracefully
