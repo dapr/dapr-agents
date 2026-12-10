@@ -68,16 +68,27 @@ class HFHubInferenceClientBase(LLMClientBase):
     )
 
     @model_validator(mode="before")
-    def validate_and_initialize(cls, values: Dict[str, Any]) -> Dict[str, Any]:
+    def validate_and_initialize(cls, values: Any) -> Any:
         """
         Ensures consistency for 'api_key' and 'token' fields before initialization.
         - Normalizes 'token' and 'api_key' to a single field.
         - Validates exclusivity of 'model' and 'base_url'.
         """
+        if not isinstance(values, dict):
+            return values
+        values = dict(values)
+
         token = values.get("token")
         api_key = values.get("api_key")
         model = values.get("model")
         base_url = values.get("base_url")
+
+        if model == "":
+            model = None
+            values["model"] = None
+        if base_url == "":
+            base_url = None
+            values["base_url"] = None
 
         # Ensure mutual exclusivity of `token` and `api_key`
         if token is not None and api_key is not None:
@@ -87,7 +98,7 @@ class HFHubInferenceClientBase(LLMClientBase):
 
         # Normalize `token` to `api_key`
         if token is not None:
-            values["api_key"] = token
+            api_key = token
             values.pop("token", None)  # Remove `token` for consistency
 
         # Use environment variable if `api_key` is not explicitly provided
@@ -135,13 +146,14 @@ class HFHubInferenceClientBase(LLMClientBase):
         Returns the appropriate configuration for the Hugging Face Inference API.
         """
         return HFInferenceClientConfig(
-            model=self.model,
+            model=None if self.base_url else self.model,
             hf_provider=self.hf_provider,
             api_key=self.api_key,
             base_url=self.base_url,
             headers=self.headers,
             cookies=self.cookies,
             proxies=self.proxies,
+            bill_to=self.bill_to,
             timeout=self.timeout,
         )
 
@@ -150,31 +162,46 @@ class HFHubInferenceClientBase(LLMClientBase):
         Initializes and returns the Hugging Face Inference client.
         """
         config: HFInferenceClientConfig = self.config
-        return InferenceClient(
-            model=config.model,
-            provider=config.hf_provider,
-            api_key=config.api_key,
-            base_url=config.base_url,
-            headers=config.headers,
-            cookies=config.cookies,
-            proxies=config.proxies,
-            timeout=self.timeout,
-        )
+        client_kwargs: Dict[str, Any] = {
+            "provider": config.hf_provider,
+            "api_key": config.api_key,
+            "headers": config.headers,
+            "cookies": config.cookies,
+            "bill_to": config.bill_to,
+            "timeout": config.timeout,
+        }
+        if config.base_url is not None:
+            client_kwargs["base_url"] = config.base_url
+        else:
+            client_kwargs["model"] = config.model
+        if config.proxies is not None:
+            client_kwargs["proxies"] = config.proxies
+        return InferenceClient(**client_kwargs)
 
     @classmethod
     def from_config(
-        cls, client_options: HFInferenceClientConfig, timeout: float = 1500
+        cls,
+        client_options: HFInferenceClientConfig,
+        timeout: Optional[float] = None,
     ):
         """
         Initializes the HFHubInferenceClientBase using HFInferenceClientConfig.
 
         Args:
             client_options: The configuration options for the client.
-            timeout: Timeout for requests (default is 1500 seconds).
+            timeout: Optional timeout override in seconds. Falls back to
+                ``client_options.timeout`` if set, otherwise 1500 seconds.
 
         Returns:
             HFHubInferenceClientBase: The initialized client instance.
         """
+        resolved_timeout = (
+            timeout
+            if timeout is not None
+            else (
+                client_options.timeout if client_options.timeout is not None else 1500
+            )
+        )
         return cls(
             model=client_options.model,
             hf_provider=client_options.hf_provider,
@@ -184,11 +211,12 @@ class HFHubInferenceClientBase(LLMClientBase):
             headers=client_options.headers,
             cookies=client_options.cookies,
             proxies=client_options.proxies,
-            timeout=timeout,
+            bill_to=client_options.bill_to,
+            timeout=resolved_timeout,
         )
 
     @property
-    def config(self) -> Dict[str, Any]:
+    def config(self) -> HFInferenceClientConfig:
         return self._config
 
     @property

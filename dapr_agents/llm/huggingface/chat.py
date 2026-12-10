@@ -34,6 +34,7 @@ from dapr_agents.llm.utils import RequestHandler, ResponseHandler
 from dapr_agents.prompt.base import PromptTemplateBase
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.tool import AgentTool
+from dapr_agents.types.llm import HFHubModelConfig
 from dapr_agents.types.message import (
     BaseMessage,
     LLMChatCandidateChunk,
@@ -90,20 +91,30 @@ class HFHubChatClient(HFHubInferenceClientBase, ChatClientBase):
         prompty_instance = Prompty.load(prompty_source)
         prompt_template = Prompty.to_prompt_template(prompty_instance)
         cfg = prompty_instance.model.configuration
+        if not isinstance(cfg, HFHubModelConfig):
+            raise ValueError(
+                "Expected Prompty model configuration type to be 'huggingface', "
+                f"but got {getattr(cfg, 'type', type(cfg).__name__)!r}."
+            )
 
-        return cls.model_validate(
-            {
-                "model": cfg.name,
-                "api_key": cfg.api_key,
-                "base_url": cfg.base_url,
-                "headers": cfg.headers,
-                "cookies": cfg.cookies,
-                "proxies": cfg.proxies,
-                "timeout": timeout,
-                "prompty": prompty_instance,
-                "prompt_template": prompt_template,
-            }
-        )
+        model_name = cfg.name or cfg.model or None
+        config_payload: Dict[str, Any] = {
+            "model": model_name,
+            "api_key": cfg.api_key,
+            "token": cfg.token,
+            "base_url": cfg.base_url,
+            "headers": cfg.headers,
+            "cookies": cfg.cookies,
+            "proxies": cfg.proxies,
+            "bill_to": cfg.bill_to,
+            "timeout": timeout,
+            "prompty": prompty_instance,
+            "prompt_template": prompt_template,
+        }
+        if "hf_provider" in cfg.model_fields_set:
+            config_payload["hf_provider"] = cfg.hf_provider
+
+        return cls.model_validate(config_payload)
 
     def generate(
         self,
