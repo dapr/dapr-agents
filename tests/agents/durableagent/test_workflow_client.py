@@ -15,7 +15,7 @@
 
 from types import SimpleNamespace
 from typing import Any, List, Optional
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import dapr.ext.workflow as wf
 import pytest
@@ -39,6 +39,7 @@ from tests.agents.durableagent.test_durable_executor import (  # noqa: F401
     patch_dapr_check,
     setup_env,
 )
+from tests.conftest import RealDaprWorkflowClient
 
 
 class _RecordingExecutor(EchoAgentExecutor):
@@ -61,7 +62,7 @@ def default_client_calls(monkeypatch) -> List[Any]:
     calls: List[Any] = []
 
     def _factory(*args: Any, **kwargs: Any) -> MagicMock:
-        client = MagicMock(spec=wf.DaprWorkflowClient)
+        client = MagicMock(spec=RealDaprWorkflowClient)
         calls.append(client)
         return client
 
@@ -96,18 +97,29 @@ def _make_agent(
 
 
 class _FakeWorkflowClient:
-    """Records scheduled workflows and completes them immediately."""
+    """Records scheduled workflows and completes them immediately.
+
+    The client is a ``create_autospec`` of the real ``DaprWorkflowClient``, so
+    a call that does not match the real method signatures fails the test.
+    """
 
     def __init__(self) -> None:
         self.scheduled: List[tuple] = []
         self.raised: List[dict] = []
         self.queried: List[str] = []
         self._states: dict = {}
+        self.client = create_autospec(RealDaprWorkflowClient, instance=True)
+        self.client.schedule_new_workflow.side_effect = self._schedule_new_workflow
+        self.client.get_workflow_state.side_effect = self._get_workflow_state
+        self.client.wait_for_workflow_completion.side_effect = (
+            self._wait_for_workflow_completion
+        )
+        self.client.raise_workflow_event.side_effect = self._raise_workflow_event
 
     def mark_running(self, instance_id: str) -> None:
         self._states[instance_id] = _running_state()
 
-    def schedule_new_workflow(self, workflow, input=None, instance_id=None):
+    def _schedule_new_workflow(self, workflow, *, input=None, instance_id=None, **_):
         self.scheduled.append((workflow, input, instance_id))
         self._states[instance_id] = SimpleNamespace(
             runtime_status=SimpleNamespace(name="COMPLETED"),
@@ -116,16 +128,14 @@ class _FakeWorkflowClient:
         )
         return instance_id
 
-    def get_workflow_state(self, instance_id, fetch_payloads=True):
+    def _get_workflow_state(self, instance_id, **_):
         self.queried.append(instance_id)
         return self._states.get(instance_id)
 
-    def wait_for_workflow_completion(
-        self, instance_id, fetch_payloads=True, timeout_in_seconds=0
-    ):
+    def _wait_for_workflow_completion(self, instance_id, **_):
         return self._states.get(instance_id)
 
-    def raise_workflow_event(self, instance_id, event_name, data=None):
+    def _raise_workflow_event(self, instance_id, event_name, *, data=None, **_):
         self.raised.append(
             {"instance_id": instance_id, "event_name": event_name, "data": data}
         )
@@ -135,62 +145,64 @@ class TestSuppliedWorkflowClient:
     def test_supplied_client_is_used_and_no_default_is_built(
         self, default_client_calls
     ):
-        client = _FakeWorkflowClient()
-        agent = _make_agent(executor=_RecordingExecutor(), workflow_client=client)
-        assert agent._wf_client is client
-        assert agent._get_wf_client() is client
+        fake = _FakeWorkflowClient()
+        agent = _make_agent(executor=_RecordingExecutor(), workflow_client=fake.client)
+        assert agent._wf_client is fake.client
+        assert agent._get_wf_client() is fake.client
         assert default_client_calls == []
 
     def test_supplied_client_kept_without_approvals(self, default_client_calls):
-        client = _FakeWorkflowClient()
-        agent = _make_agent(workflow_client=client)
-        assert agent._get_wf_client() is client
+        fake = _FakeWorkflowClient()
+        agent = _make_agent(workflow_client=fake.client)
+        assert agent._get_wf_client() is fake.client
         assert default_client_calls == []
 
     async def test_workflow_tool_start_goes_through_supplied_client(
         self, default_client_calls
     ):
-        client = _FakeWorkflowClient()
+        fake = _FakeWorkflowClient()
         executor = _RecordingExecutor()
-        agent = _make_agent(executor=executor, workflow_client=client)
+        agent = _make_agent(executor=executor, workflow_client=fake.client)
         agent.tool_executor.register_tool(agent_to_tool("helper", "Helps"))
 
         agent._bind_executor("parent", 0, SimpleNamespace(stream_context=None))
         (helper,) = [t for t in executor.bindings[-1].tools if t.name == "helper"]
         await helper.arun(task="summarize")
 
-        assert len(client.scheduled) == 1
-        workflow, payload, _ = client.scheduled[0]
+        assert len(fake.scheduled) == 1
+        workflow, payload, _ = fake.scheduled[0]
         assert workflow.endswith("helper.workflow")
         assert payload["task"] == "summarize"
         assert default_client_calls == []
 
     def test_approval_event_goes_through_supplied_client(self, default_client_calls):
-        client = _FakeWorkflowClient()
+        fake = _FakeWorkflowClient()
         agent = _make_agent(
-            hooks=Hooks(before_tool_call=[lambda ctx: None]), workflow_client=client
+            hooks=Hooks(before_tool_call=[lambda ctx: None]),
+            workflow_client=fake.client,
         )
         agent._persist_pending_approvals = MagicMock()  # type: ignore[method-assign]
         agent._pending_approvals["appr-1"] = {"instance_id": "wf-1"}
-        client.mark_running("wf-1")
+        fake.mark_running("wf-1")
 
         agent.raise_approval_event(
             instance_id="wf-1", approval_request_id="appr-1", approved=True
         )
 
-        assert client.queried == ["wf-1"]
-        assert client.raised[0]["instance_id"] == "wf-1"
-        assert client.raised[0]["event_name"] == "approval_response_appr-1"
+        assert fake.queried == ["wf-1"]
+        assert fake.raised[0]["instance_id"] == "wf-1"
+        assert fake.raised[0]["event_name"] == "approval_response_appr-1"
         assert default_client_calls == []
 
     def test_restore_pending_approvals_queries_supplied_client(
         self, default_client_calls, monkeypatch
     ):
-        client = _FakeWorkflowClient()
+        fake = _FakeWorkflowClient()
         agent = _make_agent(
-            hooks=Hooks(before_tool_call=[lambda ctx: None]), workflow_client=client
+            hooks=Hooks(before_tool_call=[lambda ctx: None]),
+            workflow_client=fake.client,
         )
-        client.mark_running("wf-1")
+        fake.mark_running("wf-1")
         monkeypatch.setattr(
             agent.state_store,
             "load",
@@ -199,7 +211,7 @@ class TestSuppliedWorkflowClient:
 
         agent._restore_pending_approvals()
 
-        assert client.queried == ["wf-1"]
+        assert fake.queried == ["wf-1"]
         assert "appr-1" in agent._pending_approvals
         assert default_client_calls == []
 
