@@ -19,6 +19,7 @@ import dataclasses
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
+from functools import lru_cache
 import inspect
 import json
 import logging
@@ -26,6 +27,8 @@ from pathlib import Path
 import types
 from typing import Any
 from uuid import UUID
+
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -112,12 +115,24 @@ def _guard(value: Any, seen: set[int]) -> Iterator[None]:
         seen.remove(obj_id)
 
 
-def _supports_mode_kwarg(func: Any) -> bool:
-    """Return True when *func* accepts a ``mode`` keyword argument."""
+def _inspect_supports_mode_kwarg(
+    func: Any, *, skip_first_positional: bool = False
+) -> bool:
+    """Inspect *func*'s signature to determine whether it accepts a ``mode`` kwarg."""
     try:
-        params = inspect.signature(func).parameters.values()
+        params = list(inspect.signature(func).parameters.values())
     except (TypeError, ValueError):
         return False
+    if (
+        skip_first_positional
+        and params
+        and params[0].kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ):
+        params = params[1:]
     return any(
         (
             param.name == "mode"
@@ -132,11 +147,35 @@ def _supports_mode_kwarg(func: Any) -> bool:
     )
 
 
+@lru_cache(maxsize=256)
+def _cached_supports_mode_kwarg(func: Any, skip_first_positional: bool) -> bool:
+    """Cache ``mode``-kwarg signature inspection per underlying function object."""
+    return _inspect_supports_mode_kwarg(
+        func, skip_first_positional=skip_first_positional
+    )
+
+
+def _supports_mode_kwarg(func: Any) -> bool:
+    """Return True when *func* accepts a ``mode`` keyword argument."""
+    if isinstance(func, types.MethodType):
+        raw_func = func.__func__
+        if raw_func is BaseModel.model_dump:
+            return True
+        try:
+            return _cached_supports_mode_kwarg(raw_func, True)
+        except TypeError:
+            return _inspect_supports_mode_kwarg(func)
+    if isinstance(func, types.FunctionType):
+        return _cached_supports_mode_kwarg(func, False)
+    return _inspect_supports_mode_kwarg(func)
+
+
 def _dump_pydantic_v2(value: Any) -> Any:
     """Dump a Pydantic v2 model in JSON mode, falling back when ``mode`` is unsupported."""
-    if _supports_mode_kwarg(value.model_dump):
-        return value.model_dump(mode="json")
-    return value.model_dump()
+    model_dump = value.model_dump
+    if _supports_mode_kwarg(model_dump):
+        return model_dump(mode="json")
+    return model_dump()
 
 
 def _to_jsonable_key(key: Any) -> Any:

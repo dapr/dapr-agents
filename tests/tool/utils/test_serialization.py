@@ -17,14 +17,17 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
+import inspect
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
 from pydantic import BaseModel, field_serializer
 
+from dapr_agents.tool.utils import serialization as serialization_mod
 from dapr_agents.tool.utils.serialization import (
     _MAX_SERIALIZATION_DEPTH,
     serialize_tool_result,
@@ -503,6 +506,92 @@ class TestSerializeToolResult:
         failing = FailingSerializerModel(value=1)
         assert serialize_tool_result(failing) == str(failing)
         assert calls == 1
+
+    def test_model_dump_mode_check_avoids_repeated_signature_inspection(self):
+        """Standard BaseModel skips inspect.signature; custom/duck methods cache per function."""
+
+        class CustomZeroArgBaseModel(BaseModel):
+            label: str
+
+            def model_dump(self):
+                return {"custom": self.label}
+
+        class DuckZeroArg:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+
+            def model_dump(self):
+                return {"idx": self.idx}
+
+        class DuckModeAware:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+
+            def model_dump(self, *, mode: str = "python"):
+                return {"idx": self.idx, "mode": mode}
+
+        class DuckReceiverNamedMode:
+            def model_dump(mode):  # noqa: N805 - intentional receiver name
+                return {"receiver": "ok"}
+
+        class UnhashableCallable:
+            __hash__ = None
+
+            def __call__(self, *, mode: str = "python"):
+                return {"unhashable": mode}
+
+        class DuckUnhashable:
+            model_dump = UnhashableCallable()
+
+        serialization_mod._cached_supports_mode_kwarg.cache_clear()
+        with patch.object(
+            serialization_mod.inspect,
+            "signature",
+            wraps=inspect.signature,
+        ) as sig_spy:
+            # Standard BaseModel subclasses take the fast path without inspect.signature.
+            models = [MockPydanticV2Model(name=f"m{i}", value=i) for i in range(10)]
+            assert len(json.loads(serialize_tool_result(models))) == 10
+            assert sig_spy.call_count == 0
+
+            # BaseModel subclass overriding model_dump without mode is inspected once.
+            custom_models = [CustomZeroArgBaseModel(label=f"c{i}") for i in range(5)]
+            assert json.loads(serialize_tool_result(custom_models)) == [
+                {"custom": f"c{i}"} for i in range(5)
+            ]
+            assert sig_spy.call_count == 1
+
+            # Duck-typed classes inspect once per underlying method across many instances.
+            duck_zero = [DuckZeroArg(i) for i in range(5)]
+            assert json.loads(serialize_tool_result(duck_zero)) == [
+                {"idx": i} for i in range(5)
+            ]
+            assert sig_spy.call_count == 2
+
+            duck_mode = [DuckModeAware(i) for i in range(5)]
+            assert json.loads(serialize_tool_result(duck_mode)) == [
+                {"idx": i, "mode": "json"} for i in range(5)
+            ]
+            assert sig_spy.call_count == 3
+
+            # Per-instance duck-typed functions on the same class do not poison each other.
+            ns_without_mode = SimpleNamespace(model_dump=lambda: {"kind": "no-mode"})
+            ns_with_mode = SimpleNamespace(
+                model_dump=lambda mode="python": {"kind": mode}
+            )
+            assert json.loads(
+                serialize_tool_result([ns_without_mode, ns_with_mode])
+            ) == [{"kind": "no-mode"}, {"kind": "json"}]
+
+            # Bound receiver named `mode` is not mistaken for a `mode` kwarg.
+            assert json.loads(serialize_tool_result(DuckReceiverNamedMode())) == {
+                "receiver": "ok"
+            }
+
+            # Unhashable callable descriptors fall back cleanly without TypeError.
+            assert json.loads(serialize_tool_result(DuckUnhashable())) == {
+                "unhashable": "json"
+            }
 
     def test_serialize_shared_non_cyclic_references_and_circular_fallback(self):
         """Shared DAG references serialize normally; true reference cycles fall back to str()."""
