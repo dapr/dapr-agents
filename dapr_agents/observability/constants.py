@@ -11,7 +11,8 @@
 # limitations under the License.
 #
 
-from typing import Any
+import warnings
+from typing import TYPE_CHECKING, Any
 
 # ============================================================================
 # Library Imports
@@ -58,10 +59,18 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
 # versions (required to coexist with packages pinning opentelemetry-api < 1.39).
 GEN_AI_TOOL_DEFINITIONS = "gen_ai.tool.definitions"
 
-# Not yet in the Python semconv package but defined in the spec:
-# https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/
-GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = "gen_ai.usage.cache_creation.input_tokens"
+# Not yet in the Python opentelemetry-semantic-conventions package.
+# Renamed from gen_ai.usage.cache_creation.input_tokens in OTel GenAI semconv v0.1.0:
+# https://github.com/open-telemetry/semantic-conventions-genai/pull/440
+# https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/registry/attributes/gen-ai.md
+GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS = "gen_ai.usage.cache_write.input_tokens"
 GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read.input_tokens"
+# Internal legacy attribute key used for one-release dual-emission without
+# triggering our own DeprecationWarning; external callers importing
+# GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS hit __getattr__ below.
+_LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS = (
+    "gen_ai.usage.cache_creation.input_tokens"
+)
 
 # ============================================================================
 # OpenInference Semantic Conventions
@@ -193,7 +202,7 @@ __all__ = [
     "GEN_AI_RESPONSE_MODEL",
     "GEN_AI_USAGE_INPUT_TOKENS",
     "GEN_AI_USAGE_OUTPUT_TOKENS",
-    "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS",
+    "GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS",
     "GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS",
     "GEN_AI_INPUT_MESSAGES",
     "GEN_AI_OUTPUT_MESSAGES",
@@ -207,3 +216,20 @@ __all__ = [
     # Helper functions
     "safe_json_dumps",
 ]
+
+
+if TYPE_CHECKING:
+    GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS: str
+else:
+
+    def __getattr__(name: str) -> str:
+        if name == "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS":
+            warnings.warn(
+                "GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS is deprecated and will be "
+                "removed in a future release; use GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS "
+                "instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
