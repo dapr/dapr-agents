@@ -206,6 +206,63 @@ def test_load_many_strips_prefix_and_skips_empty_items():
     assert result == {"a": {"count": 1}}
 
 
+@pytest.mark.parametrize("payload", [[], 42, "hello", False, None])
+@pytest.mark.parametrize("model", [None, Widget])
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_load_many_rejects_non_object_json_without_retrying(payload, model, as_bytes):
+    service, store = _make_service(key_prefix="blog:", model=model, retry_attempts=3)
+    item = _bulk_item("blog:bad", payload)
+    # JSON null is a stored value, distinct from an empty/missing response.
+    data = json.dumps(payload)
+    item.data = data.encode("utf-8") if as_bytes else data
+    store.get_bulk_state.return_value = [
+        _bulk_item("blog:valid", {"name": "valid", "count": 1}),
+        item,
+    ]
+
+    with pytest.raises(StateStoreError, match="blog:bad.*must be a dict"):
+        service.load_many(["valid", "bad"])
+
+    assert store.get_bulk_state.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "model,return_model", [(None, False), (Widget, False), (Widget, True)]
+)
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_load_many_preserves_valid_objects_and_missing_keys(
+    model, return_model, as_bytes
+):
+    service, store = _make_service(key_prefix="blog:", model=model)
+    payload = {"name": "valid", "count": 1}
+    item = _bulk_item("blog:valid", payload)
+    if as_bytes:
+        item.data = item.data.encode("utf-8")
+    store.get_bulk_state.return_value = [item, _bulk_item("blog:missing", None)]
+
+    result = service.load_many(
+        ["valid", "missing"],
+        parallelism=3,
+        state_metadata={"consistency": "strong"},
+        return_model=return_model,
+    )
+
+    expected = Widget(**payload) if return_model else payload
+    assert result == {"valid": expected}
+    store.get_bulk_state.assert_called_once_with(
+        ["blog:valid", "blog:missing"],
+        parallelism=3,
+        states_metadata={"consistency": "strong"},
+    )
+
+
+def test_load_many_preserves_empty_json_object():
+    service, store = _make_service()
+    store.get_bulk_state.return_value = [_bulk_item("empty", {})]
+
+    assert service.load_many(["empty"]) == {"empty": {}}
+
+
 def test_save_qualifies_key_and_serializes_payload():
     service, store = _make_service(key_prefix="blog:")
     service.save(key="post-1", value={"count": 1})
