@@ -13,6 +13,7 @@
 
 import os
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -124,6 +125,26 @@ def test_litellm_client_env_model():
         assert client.model == "google/gemini-pro"
 
 
+def test_litellm_client_explicit_model_overrides_env():
+    with patch.dict(os.environ, {"LITELLM_MODEL": "google/gemini-pro"}, clear=False):
+        client = LiteLLMChatClient(model="anthropic/claude-sonnet-4-6")
+        assert client.model == "anthropic/claude-sonnet-4-6"
+
+
+def test_litellm_client_empty_env_model_uses_default():
+    with patch.dict(os.environ, {"LITELLM_MODEL": ""}, clear=False):
+        client = LiteLLMChatClient()
+        assert client.model == "openai/gpt-4o"
+
+
+def test_litellm_client_model_validate_does_not_mutate_input():
+    payload: dict[str, Any] = {}
+    with patch.dict(os.environ, {"LITELLM_MODEL": "google/gemini-pro"}, clear=False):
+        client = LiteLLMChatClient.model_validate(payload)
+    assert client.model == "google/gemini-pro"
+    assert payload == {}
+
+
 def test_litellm_client_config_from_params():
     client = LiteLLMChatClient(
         api_key="sk-test-key",
@@ -205,6 +226,17 @@ def test_litellm_generate_forwards_kwargs(mock_completion):
     call_kwargs = mock_completion.call_args.kwargs
     assert call_kwargs["temperature"] == 0.3
     assert call_kwargs["max_tokens"] == 100
+
+
+@patch("litellm.completion")
+def test_litellm_generate_preserves_explicit_drop_params_false(mock_completion):
+    mock_completion.return_value = _fake_completion_response()
+
+    client = LiteLLMChatClient(model="openai/gpt-4o")
+    client.generate("hi", drop_params=False)
+
+    call_kwargs = mock_completion.call_args.kwargs
+    assert call_kwargs["drop_params"] is False
 
 
 @patch("litellm.completion")
