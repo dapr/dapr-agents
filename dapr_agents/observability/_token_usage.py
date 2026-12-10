@@ -70,8 +70,22 @@ def get_total_token_count(usage: Any) -> int | None:
 
 
 def get_cache_creation_token_count(usage: Any) -> int | None:
-    """Return cache creation token count, or None when unavailable."""
-    return coerce_token_count(get_usage_value(usage, "cache_creation_input_tokens"))
+    """Return cache creation/write token count, or None when unavailable."""
+    # Prefer top-level cache_creation_input_tokens (e.g. Anthropic prompt caching)
+    # over nested prompt_tokens_details.cache_write_tokens if both are present.
+    cache_creation = coerce_token_count(
+        get_usage_value(usage, "cache_creation_input_tokens")
+    )
+    if cache_creation is not None:
+        return cache_creation
+
+    # OpenAI-compatible proxies/providers (e.g. OpenRouter, LiteLLM) expose
+    # cache writes via prompt_tokens_details.cache_write_tokens.
+    prompt_details = get_usage_value(usage, "prompt_tokens_details")
+    if prompt_details is not None:
+        return coerce_token_count(get_usage_value(prompt_details, "cache_write_tokens"))
+
+    return None
 
 
 def get_cache_read_token_count(usage: Any) -> int | None:

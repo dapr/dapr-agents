@@ -24,13 +24,13 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from dapr_agents.observability.constants import (
-    GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
     GEN_AI_USAGE_INPUT_TOKENS,
     GEN_AI_USAGE_OUTPUT_TOKENS,
     LLM_TOKEN_COUNT_COMPLETION,
     LLM_TOKEN_COUNT_PROMPT,
     LLM_TOKEN_COUNT_TOTAL,
+    _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS as GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
 )
 from dapr_agents.observability.message_processors import (
     extract_token_usage,

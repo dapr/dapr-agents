@@ -29,12 +29,13 @@ from typing import Any, Dict
 from ..constants import (
     GEN_AI_OUTPUT_MESSAGES,
     GEN_AI_RESPONSE_FINISH_REASONS,
-    GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+    GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
     GEN_AI_USAGE_INPUT_TOKENS,
     GEN_AI_USAGE_OUTPUT_TOKENS,
     Status,
     StatusCode,
+    _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
     safe_json_dumps,
 )
 from .._token_usage import (
@@ -341,10 +342,14 @@ class LLMStreamingMixin:
                 if output_tokens is not None:
                     span.set_attribute(GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens)
 
-                cache_creation = get_cache_creation_token_count(usage)
-                if cache_creation is not None:
+                cache_write = get_cache_creation_token_count(usage)
+                if cache_write is not None:
                     span.set_attribute(
-                        GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS, cache_creation
+                        GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, cache_write
+                    )
+                    # Dual-emit legacy attribute for one deprecation release.
+                    span.set_attribute(
+                        _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS, cache_write
                     )
 
                 cache_read = get_cache_read_token_count(usage)
