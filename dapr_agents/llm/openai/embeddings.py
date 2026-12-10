@@ -46,19 +46,23 @@ class OpenAIEmbeddingClient(OpenAIClientBase):
     )
 
     @model_validator(mode="before")
-    def validate_and_initialize(cls, values: Dict[str, Any]) -> Dict[str, Any]:
+    @classmethod
+    def validate_and_initialize(cls, values: Any) -> Any:
         """
         Ensures that the 'model' attribute is set during validation.
-        If 'model' is not provided, defaults to 'text-embedding-ada-002' or uses 'azure_deployment' if available.
+        If 'model' is not provided, defaults to 'azure_deployment' if available or 'text-embedding-ada-002'.
 
         Args:
-            values (Dict[str, Any]): Dictionary of model attributes to validate and initialize.
+            values (Any): Dictionary of model attributes to validate and initialize.
 
         Returns:
-            Dict[str, Any]: Updated dictionary of validated attributes.
+            Any: Updated dictionary of validated attributes.
         """
-        if "model" not in values or values["model"] is None:
-            values["model"] = values.get("azure_deployment", "text-embedding-ada-002")
+        if not isinstance(values, dict):
+            return values
+        if not values.get("model"):
+            values = dict(values)
+            values["model"] = values.get("azure_deployment") or "text-embedding-ada-002"
         return values
 
     def model_post_init(self, __context: Any) -> None:
@@ -93,16 +97,20 @@ class OpenAIEmbeddingClient(OpenAIClientBase):
         Raises:
             ValueError: If the client fails to generate embeddings.
         """
-        logger.info(f"Using model '{self.model}' for embedding generation.")
-
         # If a model is provided, override the default model
-        model = model or self.model
+        effective_model = model or self.model
+        logger.info(f"Using model '{effective_model}' for embedding generation.")
 
-        response = self.client.embeddings.create(
-            model=model,
-            input=input,
-            encoding_format=self.encoding_format,
-            dimensions=self.dimensions,
-            user=self.user,
-        )
+        params: dict[str, Any] = {
+            "model": effective_model,
+            "input": input,
+        }
+        if self.encoding_format is not None:
+            params["encoding_format"] = self.encoding_format
+        if self.dimensions is not None:
+            params["dimensions"] = self.dimensions
+        if self.user is not None:
+            params["user"] = self.user
+
+        response = self.client.embeddings.create(**params)
         return response
