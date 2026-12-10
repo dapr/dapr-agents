@@ -30,7 +30,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dapr_agents.llm.utils.structure import StructureHandler, _repair_json_content
 from dapr_agents.types.exceptions import StructureError
-from dapr_agents.workflow.utils.activities import validate_result
+from dapr_agents.workflow.utils.activities import (
+    build_llm_params,
+    convert_result,
+    validate_result,
+)
 
 
 def _message(content=None, tool_calls=None, refusal=None):
@@ -350,9 +354,11 @@ class TestValidateAgainstSignature:
             )
             == expected_list
         )
-        assert StructureHandler.validate_against_signature(
+        tuple_homog = StructureHandler.validate_against_signature(
             [{"alpha": 1}], tuple[_Alpha, ...]
-        ) == [{"alpha": 1}]
+        )
+        assert tuple_homog == ({"alpha": 1},)
+        assert isinstance(tuple_homog, tuple)
         assert StructureHandler.validate_against_signature([], list[_Alpha]) == []
         assert (
             StructureHandler.validate_against_signature(None, list[_Alpha] | None)
@@ -419,9 +425,11 @@ class TestValidateAgainstSignature:
         assert tuple_list == [({"alpha": 6}, "tag")]
         assert json.loads(json.dumps(tuple_list)) == [[{"alpha": 6}, "tag"]]
 
-        assert StructureHandler.validate_against_signature(
+        union_tuple = StructureHandler.validate_against_signature(
             [_Alpha(alpha=7), _Beta(beta="eight")], tuple[_Alpha | _Beta, ...]
-        ) == [{"alpha": 7}, {"beta": "eight"}]
+        )
+        assert union_tuple == ({"alpha": 7}, {"beta": "eight"})
+        assert isinstance(union_tuple, tuple)
 
         with pytest.raises(TypeError, match="item 1"):
             StructureHandler.validate_against_signature(
@@ -456,3 +464,55 @@ class TestValidateAgainstSignature:
         assert await validate_result(
             [_Alpha(alpha=12), _Beta(beta="mix")], inspect.signature(fn_union_list)
         ) == [{"alpha": 12}, {"beta": "mix"}]
+
+    @pytest.mark.asyncio
+    async def test_activity_build_llm_params_and_convert_result_for_model_sequences(
+        self,
+    ):
+        def fn_single() -> _Alpha: ...
+        def fn_list() -> list[_Alpha]: ...
+        def fn_tuple() -> tuple[_Alpha, ...]: ...
+        def fn_opt_list() -> Optional[list[_Alpha]]: ...
+
+        # Single-model activity keeps the model directly.
+        single_params = build_llm_params(inspect.signature(fn_single), "hi", "json")
+        assert single_params["response_format"] is _Alpha
+
+        # Sequence-of-model activities wrap into IterableModel so the LLM returns a
+        # collection, convert_result unwraps it to list[dict], and validate_result
+        # preserves list vs tuple semantics.
+        for fn, expected in [
+            (fn_list, [{"alpha": 1}, {"alpha": 2}]),
+            (fn_tuple, ({"alpha": 1}, {"alpha": 2})),
+            (fn_opt_list, [{"alpha": 1}, {"alpha": 2}]),
+        ]:
+            sig = inspect.signature(fn)
+            params = build_llm_params(sig, "list items", "json")
+            fmt = params["response_format"]
+            assert issubclass(fmt, BaseModel)
+            assert fmt is not _Alpha
+            assert "objects" in fmt.model_fields
+
+            req = StructureHandler.generate_request(
+                fmt, "openai", structured_mode="json"
+            )
+            assert (
+                "objects"
+                in req["response_format"]["json_schema"]["schema"]["properties"]
+            )
+
+            iterable_instance = fmt(objects=[_Alpha(alpha=1), _Alpha(alpha=2)])
+            converted = convert_result(iterable_instance)
+            assert converted == [{"alpha": 1}, {"alpha": 2}]
+            validated = await validate_result(converted, sig)
+            assert validated == expected
+            assert type(validated) is type(expected)
+
+            # Passing the IterableModel instance directly to validate_result also works.
+            direct_validated = await validate_result(iterable_instance, sig)
+            assert direct_validated == expected
+            assert type(direct_validated) is type(expected)
+
+        # Non-sequence single object dict is still rejected for list[Model].
+        with pytest.raises(TypeError, match="Expected a sequence"):
+            await validate_result({"alpha": 1}, inspect.signature(fn_list))

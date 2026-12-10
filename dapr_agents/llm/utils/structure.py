@@ -45,6 +45,10 @@ T = TypeVar("T", bound=BaseModel)
 UNION_ORIGINS = (Union, types.UnionType)
 
 
+class _IterableModelBase(BaseModel):
+    """Internal marker base for Pydantic wrapper models created by create_iterable_model."""
+
+
 def _repair_json_content(text: str) -> str:
     """Best-effort repair of LLM JSON content with common formatting flaws.
 
@@ -298,7 +302,7 @@ class StructureHandler:
         )
 
         iterable_model = create_model(
-            iterable_model_name, objects=objects_field, __base__=(BaseModel,)
+            iterable_model_name, objects=objects_field, __base__=(_IterableModelBase,)
         )
 
         iterable_model.__doc__ = (
@@ -308,6 +312,11 @@ class StructureHandler:
         )
 
         return iterable_model
+
+    @staticmethod
+    def is_iterable_model_instance(value: Any) -> bool:
+        """Return True if `value` is an instance of a wrapper model built by `create_iterable_model`."""
+        return isinstance(value, _IterableModelBase)
 
     @staticmethod
     def extract_structured_response(
@@ -751,6 +760,8 @@ class StructureHandler:
         result: Any, label: str
     ) -> Union[List[Any], tuple[Any, ...]]:
         items: Any = result
+        if StructureHandler.is_iterable_model_instance(items):
+            items = items.objects
         if isinstance(items, str):
             raw = items
             try:
@@ -997,11 +1008,15 @@ class StructureHandler:
             if is_homogeneous:
                 item_type = StructureHandler.unwrap_annotated_type(args[0])
                 if isinstance(item_type, type) and issubclass(item_type, BaseModel):
-                    return StructureHandler._validate_model_sequence(result, item_type)
+                    validated_seq = StructureHandler._validate_model_sequence(
+                        result, item_type
+                    )
+                    return tuple(validated_seq) if origin is tuple else validated_seq
                 if StructureHandler._contains_pydantic_model(item_type):
-                    return StructureHandler._validate_typed_sequence(
+                    validated_seq = StructureHandler._validate_typed_sequence(
                         result, item_type, expected_type
                     )
+                    return tuple(validated_seq) if origin is tuple else validated_seq
             elif any(StructureHandler._contains_pydantic_model(arg) for arg in args):
                 return StructureHandler._validate_fixed_model_tuple(
                     result, args, expected_type
