@@ -13,6 +13,7 @@
 
 import json
 
+import httpx
 import pytest
 
 from dapr_agents.llm.huggingface import HFHubChatClient
@@ -76,15 +77,19 @@ def test_base_url_initializes_client_and_generates_against_endpoint(
     assert client.model == "my-custom-model"
     assert client.config.base_url == base_url
     assert client.config.model is None
-    assert client.client.model == base_url
 
     captured: dict = {}
 
-    def fake_inner_post(request_parameters, stream=False):
-        captured["url"] = request_parameters.url
-        captured["json"] = request_parameters.json
-        return json.dumps(
-            {
+    def fake_send(
+        self: httpx.Client, request: httpx.Request, *args, **kwargs
+    ) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["json"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            request=request,
+            json={
                 "id": "chatcmpl-1",
                 "model": "my-custom-model",
                 "choices": [
@@ -94,14 +99,15 @@ def test_base_url_initializes_client_and_generates_against_endpoint(
                         "finish_reason": "stop",
                     }
                 ],
-            }
-        ).encode()
+            },
+        )
 
-    client.client._inner_post = fake_inner_post
+    monkeypatch.setattr(httpx.Client, "send", fake_send)
 
     response = client.generate("hello")
 
     assert captured["url"] == f"{base_url}/v1/chat/completions"
+    assert captured["auth"] == "Bearer hf_test_key"
     assert captured["json"]["model"] == "my-custom-model"
     assert response.get_message().content == "hello back"
 

@@ -71,7 +71,8 @@ class HFHubInferenceClientBase(LLMClientBase):
     def validate_and_initialize(cls, values: Any) -> Any:
         """
         Ensures consistency for 'api_key' and 'token' fields before initialization.
-        - Normalizes 'token' and 'api_key' to a single field.
+        - Normalizes 'token' and 'api_key' to a single field, with explicit credentials
+          taking precedence over the ``HUGGINGFACE_API_KEY`` environment variable.
         - Validates exclusivity of 'model' and 'base_url'.
         """
         if not isinstance(values, dict):
@@ -187,10 +188,14 @@ class HFHubInferenceClientBase(LLMClientBase):
         """
         Initializes the HFHubInferenceClientBase using HFInferenceClientConfig.
 
+        Timeout resolution order:
+            1. Explicit ``timeout`` argument passed to ``from_config`` (when not ``None``).
+            2. ``client_options.timeout`` (when not ``None``).
+            3. Default fallback of ``1500`` seconds.
+
         Args:
             client_options: The configuration options for the client.
-            timeout: Optional timeout override in seconds. Falls back to
-                ``client_options.timeout`` if set, otherwise 1500 seconds.
+            timeout: Optional timeout override in seconds.
 
         Returns:
             HFHubInferenceClientBase: The initialized client instance.
