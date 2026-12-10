@@ -108,7 +108,7 @@ jobs:
         sudo sysctl -w net.ipv4.ip_local_reserved_ports="${current:+$current,}$ports"
 
     - name: Set up Docker
-      uses: docker/setup-docker-action@7ec28a010822b4626af4874f9448a4b05ac6f3e5 # v5.6.0
+      uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
 
     - name: Install Dapr CLI
       run: |
@@ -139,7 +139,7 @@ jobs:
         done
 
     - name: Install uv
-      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       with:
         version: "latest"
 
