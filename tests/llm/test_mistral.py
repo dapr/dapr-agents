@@ -100,6 +100,7 @@ def test_mistral_generate_without_usage(mock_mistral_class):
     mock_resp.model = "mistral-small"
     mock_resp.choices = [mock_choice]
     mock_resp.usage = None
+    mock_resp.created = None
 
     mock_instance.chat.complete.return_value = mock_resp
 
