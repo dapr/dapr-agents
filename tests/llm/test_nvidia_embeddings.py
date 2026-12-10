@@ -11,6 +11,7 @@
 # limitations under the License.
 #
 
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -71,7 +72,7 @@ def test_create_embedding_does_not_mutate_caller_extra_body_or_leak_to_later_cal
 
 def test_create_embedding_does_not_mutate_empty_extra_body():
     client, captured = _client_with_captured_body(input_type="query", truncate="END")
-    caller_extra = {}
+    caller_extra: dict[str, Any] = {}
 
     client.create_embedding(input="hello", extra_body=caller_extra)
 
