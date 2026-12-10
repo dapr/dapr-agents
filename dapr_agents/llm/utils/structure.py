@@ -13,6 +13,7 @@
 
 import json
 import logging
+import types
 from collections.abc import Iterable
 from typing import (
     Annotated,
@@ -41,6 +42,11 @@ from dapr_agents.types import (
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+UNION_ORIGINS = (Union, types.UnionType)
+
+
+class _IterableModelBase(BaseModel):
+    """Internal marker base for Pydantic wrapper models created by create_iterable_model."""
 
 
 def _repair_json_content(text: str) -> str:
@@ -129,11 +135,28 @@ class StructureHandler:
 
     @staticmethod
     def normalize_iterable_format(tp: Any) -> Any:
+        tp = StructureHandler.unwrap_annotated_type(tp)
         origin = get_origin(tp)
         args = get_args(tp)
 
+        # Unwrap Optional[Iterable[BaseModel]] / Iterable[BaseModel] | None so
+        # request generation wraps the inner iterable instead of losing container info.
+        if origin in UNION_ORIGINS:
+            non_none = [
+                StructureHandler.unwrap_annotated_type(arg)
+                for arg in args
+                if StructureHandler.unwrap_annotated_type(arg) is not type(None)
+            ]
+            if len(non_none) == 1:
+                normalized = StructureHandler.normalize_iterable_format(non_none[0])
+                if normalized is not non_none[0]:
+                    return normalized
+                return tp
+
         if origin in (list, List, tuple, Iterable) and args:
-            item_type = args[0]
+            if origin is tuple and len(args) > 1 and args[1] is not Ellipsis:
+                return tp
+            item_type = StructureHandler.unwrap_annotated_type(args[0])
             if isinstance(item_type, type) and issubclass(item_type, BaseModel):
                 logger.debug(
                     "Detected iterable of BaseModel. Wrapping in generated Pydantic model."
@@ -279,7 +302,7 @@ class StructureHandler:
         )
 
         iterable_model = create_model(
-            iterable_model_name, objects=objects_field, __base__=(BaseModel,)
+            iterable_model_name, objects=objects_field, __base__=(_IterableModelBase,)
         )
 
         iterable_model.__doc__ = (
@@ -289,6 +312,11 @@ class StructureHandler:
         )
 
         return iterable_model
+
+    @staticmethod
+    def is_iterable_model_instance(value: Any) -> bool:
+        """Return True if `value` is an instance of a wrapper model built by `create_iterable_model`."""
+        return isinstance(value, _IterableModelBase)
 
     @staticmethod
     def extract_structured_response(
@@ -638,7 +666,7 @@ class StructureHandler:
 
     @staticmethod
     def resolve_all_pydantic_models(tp: Any) -> List[Type[BaseModel]]:
-        models = []
+        models: List[Type[BaseModel]] = []
 
         tp = StructureHandler.unwrap_annotated_type(tp)
         origin = get_origin(tp)
@@ -652,26 +680,38 @@ class StructureHandler:
                 pass
 
         if origin in (list, List, tuple, Iterable) and args:
-            inner = args[0]
-            if isinstance(inner, type):
-                try:
-                    if issubclass(inner, BaseModel):
-                        return [inner]
-                except TypeError:
-                    pass
-            else:
-                logger.debug(
-                    f"[resolve] Skipping non-class inner: {inner} ({type(inner)})"
-                )
-
-        if origin is Union:
-            for arg in args:
-                if isinstance(arg, type):
+            inner_args = (
+                (args[0],)
+                if origin is tuple and len(args) == 2 and args[1] is Ellipsis
+                else args
+            )
+            for inner in inner_args:
+                unwrapped = StructureHandler.unwrap_annotated_type(inner)
+                if isinstance(unwrapped, type):
                     try:
-                        if issubclass(arg, BaseModel):
-                            models.append(arg)
+                        if issubclass(unwrapped, BaseModel):
+                            models.append(unwrapped)
                     except TypeError:
                         continue
+                else:
+                    logger.debug(
+                        f"[resolve] Skipping non-class inner: {inner} ({type(inner)})"
+                    )
+            return list(dict.fromkeys(models))
+
+        if origin in UNION_ORIGINS:
+            for arg in args:
+                unwrapped = StructureHandler.unwrap_annotated_type(arg)
+                if isinstance(unwrapped, type):
+                    try:
+                        if issubclass(unwrapped, BaseModel):
+                            models.append(unwrapped)
+                    except TypeError:
+                        continue
+                elif get_origin(unwrapped) in UNION_ORIGINS:
+                    models.extend(
+                        StructureHandler.resolve_all_pydantic_models(unwrapped)
+                    )
 
         return list(dict.fromkeys(models))
 
@@ -707,16 +747,170 @@ class StructureHandler:
             return None
 
     @staticmethod
+    def _validate_single_model(
+        result: Any, model_cls: Type[BaseModel]
+    ) -> Dict[str, Any]:
+        if isinstance(result, model_cls):
+            return result.model_dump()
+        validated = StructureHandler.validate_response(result, model_cls)
+        return validated.model_dump()
+
+    @staticmethod
+    def _parse_sequence_input(
+        result: Any, label: str
+    ) -> Union[List[Any], tuple[Any, ...]]:
+        items: Any = result
+        if StructureHandler.is_iterable_model_instance(items):
+            items = items.objects
+        if isinstance(items, str):
+            raw = items
+            try:
+                items = json.loads(raw)
+            except json.JSONDecodeError:
+                repaired = _repair_json_content(raw)
+                if not repaired:
+                    raise TypeError(
+                        f"Validation failed for {label}: "
+                        "string result is not valid JSON."
+                    )
+                try:
+                    items = json.loads(repaired)
+                except json.JSONDecodeError as e:
+                    raise TypeError(f"Validation failed for {label}: {e}") from e
+
+        if not isinstance(items, (list, tuple)):
+            raise TypeError(
+                f"Expected a sequence for {label}, got {type(items).__name__}."
+            )
+        return items
+
+    @staticmethod
+    def _validate_model_sequence(
+        result: Any, item_cls: Type[BaseModel]
+    ) -> List[Dict[str, Any]]:
+        items = StructureHandler._parse_sequence_input(
+            result, f"list of {item_cls.__name__}"
+        )
+
+        validated_items: List[Dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            try:
+                validated_items.append(
+                    StructureHandler._validate_single_model(item, item_cls)
+                )
+            except (ValidationError, StructureError) as e:
+                raise TypeError(
+                    f"Validation failed for item {idx} of {item_cls.__name__}: {e}"
+                ) from e
+        return validated_items
+
+    @staticmethod
+    def _contains_pydantic_model(tp: Any) -> bool:
+        tp = StructureHandler.unwrap_annotated_type(tp)
+        if isinstance(tp, type):
+            try:
+                return issubclass(tp, BaseModel)
+            except TypeError:
+                return False
+
+        origin = get_origin(tp)
+        args = get_args(tp)
+        if origin in UNION_ORIGINS:
+            return any(StructureHandler._contains_pydantic_model(arg) for arg in args)
+        if origin in (list, List, tuple, Iterable) and args:
+            inner_args = (
+                (args[0],)
+                if origin is tuple and len(args) == 2 and args[1] is Ellipsis
+                else args
+            )
+            return any(
+                StructureHandler._contains_pydantic_model(inner) for inner in inner_args
+            )
+        return False
+
+    @staticmethod
+    def _validate_typed_sequence(
+        result: Any, item_type: Any, expected_type: Any
+    ) -> List[Any]:
+        items = StructureHandler._parse_sequence_input(result, str(expected_type))
+        validated_items: List[Any] = []
+        for idx, item in enumerate(items):
+            try:
+                validated_items.append(
+                    StructureHandler.validate_against_signature(item, item_type)
+                )
+            except (ValidationError, StructureError, TypeError) as e:
+                raise TypeError(
+                    f"Validation failed for item {idx} of {expected_type}: {e}"
+                ) from e
+        return validated_items
+
+    @staticmethod
+    def _validate_fixed_model_tuple(
+        result: Any, elem_types: tuple[Any, ...], expected_type: Any
+    ) -> tuple[Any, ...]:
+        items = StructureHandler._parse_sequence_input(result, str(expected_type))
+        if len(items) != len(elem_types):
+            raise TypeError(
+                f"Expected a {len(elem_types)}-item tuple for {expected_type}, "
+                f"got {len(items)}."
+            )
+
+        validated_items: List[Any] = []
+        for idx, (item, elem_type) in enumerate(zip(items, elem_types)):
+            try:
+                validated_items.append(
+                    StructureHandler.validate_against_signature(item, elem_type)
+                )
+            except (ValidationError, StructureError, TypeError) as e:
+                raise TypeError(
+                    f"Validation failed for tuple item {idx} "
+                    f"({StructureHandler._variant_label(elem_type)}): {e}"
+                ) from e
+        return tuple(validated_items)
+
+    @staticmethod
+    def _variant_label(variant: Any) -> str:
+        if isinstance(variant, type) and get_origin(variant) is None:
+            return variant.__name__
+        return str(variant)
+
+    @staticmethod
+    def _flatten_union_variants(args: tuple[Any, ...]) -> List[Any]:
+        flattened: List[Any] = []
+        for arg in args:
+            unwrapped = StructureHandler.unwrap_annotated_type(arg)
+            if get_origin(unwrapped) in UNION_ORIGINS:
+                flattened.extend(
+                    StructureHandler._flatten_union_variants(get_args(unwrapped))
+                )
+            else:
+                flattened.append(unwrapped)
+        return flattened
+
+    @staticmethod
     def validate_against_signature(result: Any, expected_type: Any) -> Any:
         """
         Validates a result against an expected return annotation type.
 
         Supports:
         - Single BaseModel
-        - List[BaseModel]
-        - Union[BaseModel, ...]
+        - List[BaseModel] / tuple[BaseModel, ...]
+        - Fixed-length tuples containing BaseModels (e.g. tuple[ModelA, ModelB], tuple[ModelA, str])
+        - Union[BaseModel, ...] / Optional[BaseModel] / PEP 604 `A | B`
         - Primitives (int, str, bool, etc.)
         - Dict[str, Any], List[Dict[str, Any]]
+
+        Union precedence:
+        1. Exact `BaseModel` instance match, then subclass `BaseModel` match.
+        2. `None` when `None` is a member of the union.
+        3. Pydantic model / model-sequence variants (regardless of declaration
+           order, since upstream `convert_result()` passes LLM outputs as JSON
+           strings or dumped dicts that still need model validation; configure
+           `ConfigDict(extra="forbid")` on a model if extra keys should fall
+           through to a `dict` variant).
+        4. Direct runtime `isinstance` matches on non-model variants, then
+           `TypeAdapter` coercion.
 
         Returns:
             Any: The validated and possibly transformed result (e.g., model_dump()).
@@ -729,34 +923,104 @@ class StructureHandler:
         origin = get_origin(expected_type)
         args = get_args(expected_type)
 
-        # Handle one or more BaseModels
-        models = StructureHandler.resolve_all_pydantic_models(expected_type)
-        if models:
-            validation_errors = {}
-            for model_cls in models:
+        # Handle typing.Union, Optional, and PEP 604 `A | B`
+        if origin in UNION_ORIGINS:
+            unwrapped_args = StructureHandler._flatten_union_variants(args)
+
+            # Prefer an exact BaseModel instance match before structural coercion
+            # so a sibling/subclass with extra fields is not narrowed by an earlier variant.
+            if isinstance(result, BaseModel):
+                for variant in unwrapped_args:
+                    if (
+                        isinstance(variant, type)
+                        and issubclass(variant, BaseModel)
+                        and type(result) is variant
+                    ):
+                        return result.model_dump()
+                for variant in unwrapped_args:
+                    if (
+                        isinstance(variant, type)
+                        and issubclass(variant, BaseModel)
+                        and isinstance(result, variant)
+                    ):
+                        return result.model_dump()
+
+            if result is None and type(None) in unwrapped_args:
+                return None
+
+            model_variants: List[Any] = []
+            other_variants: List[Any] = []
+            for variant in unwrapped_args:
+                if StructureHandler._contains_pydantic_model(variant):
+                    model_variants.append(variant)
+                else:
+                    other_variants.append(variant)
+
+            # Try Pydantic model variants before non-model runtime checks because
+            # LLM outputs arrive from convert_result() as JSON strings or dicts
+            # and must still coerce into model variants regardless of union order.
+            errors: Dict[str, Exception] = {}
+            for variant in model_variants:
                 try:
-                    # Always validate the entire result against the model class
-                    # Don't try to validate individual list items
-                    validated = StructureHandler.validate_response(result, model_cls)
-                    return validated.model_dump()
-                except ValidationError as e:
-                    validation_errors[model_cls.__name__] = e
+                    return StructureHandler.validate_against_signature(result, variant)
+                except (ValidationError, StructureError, TypeError) as e:
+                    errors[StructureHandler._variant_label(variant)] = e
+
+            # Check direct runtime type matches before TypeAdapter coercion
+            # so e.g. "42" matches `str` in `int | str` instead of coercing to int.
+            for variant in other_variants:
+                if variant is type(None):
                     continue
-
-            # If we get here, all models failed validation
-            if validation_errors:
-                error_details = "\n".join(
-                    f"{model}: {error}" for model, error in validation_errors.items()
-                )
-                raise TypeError(
-                    f"Validation failed for all possible models:\n{error_details}"
-                )
-
-        # Handle Union[str, dict, etc.]
-        if origin is Union:
-            for variant in args:
                 if isinstance(variant, type) and isinstance(result, variant):
                     return result
+
+            for variant in other_variants:
+                if variant is type(None):
+                    continue
+                try:
+                    return StructureHandler.validate_against_signature(result, variant)
+                except (ValidationError, StructureError, TypeError) as e:
+                    errors[StructureHandler._variant_label(variant)] = e
+
+            error_details = "\n".join(
+                f"{variant}: {error}" for variant, error in errors.items()
+            )
+            raise TypeError(
+                f"Validation failed for all possible variants of {expected_type}:\n{error_details}"
+            )
+
+        # Handle direct BaseModel
+        if isinstance(expected_type, type) and issubclass(expected_type, BaseModel):
+            try:
+                return StructureHandler._validate_single_model(result, expected_type)
+            except (ValidationError, StructureError) as e:
+                raise TypeError(
+                    f"Validation failed for {expected_type.__name__}: {e}"
+                ) from e
+
+        # Handle homogeneous sequences containing BaseModels (e.g. list[Model],
+        # tuple[Model, ...], list[ModelA | ModelB], list[Optional[Model]],
+        # list[tuple[Model, str]]) and fixed-length tuples containing BaseModels.
+        if origin in (list, List, tuple, Iterable) and args:
+            is_homogeneous = origin is not tuple or (
+                len(args) == 2 and args[1] is Ellipsis
+            )
+            if is_homogeneous:
+                item_type = StructureHandler.unwrap_annotated_type(args[0])
+                if isinstance(item_type, type) and issubclass(item_type, BaseModel):
+                    validated_seq = StructureHandler._validate_model_sequence(
+                        result, item_type
+                    )
+                    return tuple(validated_seq) if origin is tuple else validated_seq
+                if StructureHandler._contains_pydantic_model(item_type):
+                    validated_seq = StructureHandler._validate_typed_sequence(
+                        result, item_type, expected_type
+                    )
+                    return tuple(validated_seq) if origin is tuple else validated_seq
+            elif any(StructureHandler._contains_pydantic_model(arg) for arg in args):
+                return StructureHandler._validate_fixed_model_tuple(
+                    result, args, expected_type
+                )
 
         # Handle Dict[str, Any]
         if origin is dict and isinstance(result, dict):
@@ -772,7 +1036,7 @@ class StructureHandler:
             adapter = TypeAdapter(expected_type)
             return adapter.validate_python(result)
         except ValidationError as e:
-            raise TypeError(f"Validation failed for type {expected_type}: {e}")
+            raise TypeError(f"Validation failed for type {expected_type}: {e}") from e
 
     @staticmethod
     def ensure_json_only_system_prompt(params: Dict[str, Any]) -> Dict[str, Any]:
