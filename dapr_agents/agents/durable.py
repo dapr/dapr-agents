@@ -322,6 +322,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         agent_metadata: Optional[Dict[str, Any]] = None,
         workflow_grpc: Optional[WorkflowGrpcOptions] = None,
         runtime: Optional[wf.WorkflowRuntime] = None,
+        workflow_client: Optional[wf.DaprWorkflowClient] = None,
         retry_policy: WorkflowRetryPolicy = WorkflowRetryPolicy(),
         agent_observability: Optional[AgentObservabilityConfig] = None,
         configuration: Optional[RuntimeSubscriptionConfig] = None,
@@ -372,6 +373,13 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             agent_metadata: Extra metadata to publish to the registry.
             workflow_grpc: Optional gRPC overrides for the workflow runtime channel.
             runtime: Optional pre-existing workflow runtime to attach to.
+            workflow_client: Optional workflow client the agent uses for every
+                workflow call it makes itself: scheduling workflow-backed tool
+                runs, querying run state and raising approval events. When
+                omitted, the agent builds a default ``DaprWorkflowClient`` as
+                needed. A supplied client is not closed by the agent. Runs
+                started through ``AgentRunner`` use the runner's client
+                (``AgentRunner(wf_client=...)``).
             retry_policy: Durable retry policy configuration.
             agent_observability: Observability configuration for tracing/logging.
             configuration: Optional configuration store settings for hot-reloading.
@@ -475,14 +483,15 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         # submit_approval_response). Created once here, and only when a run can
         # wait for a human approval: HITL hooks are configured or the executor
         # can pause on a tool call. Workflow-backed tools called from
-        # run_executor create it on first use via _get_wf_client.
+        # run_executor create it on first use via _get_wf_client. A client
+        # supplied through ``workflow_client`` is used as-is and never replaced.
         approvals_possible = bool(hooks and hooks.before_tool_call) or bool(
             executor is not None and executor.supports_tool_approval
         )
         self._approvals_possible = approvals_possible
-        self._wf_client: Optional[wf.DaprWorkflowClient] = (
-            wf.DaprWorkflowClient() if approvals_possible else None
-        )
+        self._wf_client: Optional[wf.DaprWorkflowClient] = workflow_client
+        if self._wf_client is None and approvals_possible:
+            self._wf_client = wf.DaprWorkflowClient()
         self._wf_client_lock = threading.Lock()
 
         # Per-session listener cache, keyed by (instance_id, cfg_hash).
