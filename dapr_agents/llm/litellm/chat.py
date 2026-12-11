@@ -74,11 +74,9 @@ class LiteLLMChatClient(LiteLLMClientBase, ChatClientBase):
 
     @model_validator(mode="before")
     def validate_and_initialize(cls, values: Dict[str, Any]) -> Dict[str, Any]:
-        env_model = os.environ.get("LITELLM_MODEL")
-        if env_model:
-            values["model"] = env_model
-        elif not values.get("model"):
-            values["model"] = "openai/gpt-4o"
+        if isinstance(values, dict) and not values.get("model"):
+            values = dict(values)
+            values["model"] = os.environ.get("LITELLM_MODEL") or "openai/gpt-4o"
         return values
 
     def model_post_init(self, __context: Any) -> None:
@@ -150,8 +148,8 @@ class LiteLLMChatClient(LiteLLMClientBase, ChatClientBase):
 
         params = RequestHandler.make_params_json_serializable(params)
 
-        # LiteLLM-specific: silently drop provider-unsupported kwargs
-        params["drop_params"] = True
+        # LiteLLM-specific: silently drop provider-unsupported kwargs by default
+        params.setdefault("drop_params", True)
         if self.config.api_key:
             params["api_key"] = self.config.api_key
         if self.config.api_base:
