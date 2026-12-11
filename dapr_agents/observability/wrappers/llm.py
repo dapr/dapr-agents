@@ -41,6 +41,12 @@ from ..constants import (
     context_api,
     safe_json_dumps,
 )
+from .._token_usage import (
+    get_cache_creation_token_count,
+    get_cache_read_token_count,
+    get_input_token_count,
+    get_output_token_count,
+)
 from ..message_processors import (
     convert_messages_to_genai_format,
     convert_messages_to_openinference,
@@ -510,70 +516,28 @@ class LLMWrapper(LLMStreamingMixin):
             usage = metadata.usage
 
         if usage is not None:
-            input_tokens = (
-                usage.get("prompt_tokens")
-                if isinstance(usage, dict)
-                else getattr(usage, "prompt_tokens", None)
-            )
-            output_tokens = (
-                usage.get("completion_tokens")
-                if isinstance(usage, dict)
-                else getattr(usage, "completion_tokens", None)
-            )
+            input_tokens = get_input_token_count(usage)
             if input_tokens is not None:
                 span.set_attribute(GEN_AI_USAGE_INPUT_TOKENS, input_tokens)
+
+            output_tokens = get_output_token_count(usage)
             if output_tokens is not None:
                 span.set_attribute(GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens)
 
-            # Cache token details (spec-defined, not yet in Python semconv pkg)
-            prompt_details = (
-                usage.get("prompt_tokens_details")
-                if isinstance(usage, dict)
-                else getattr(usage, "prompt_tokens_details", None)
-            )
-            cache_write_tokens = None
-            if prompt_details is not None:
-                cached = (
-                    prompt_details.get("cached_tokens")
-                    if isinstance(prompt_details, dict)
-                    else getattr(prompt_details, "cached_tokens", None)
-                )
-                if cached is not None:
-                    span.set_attribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cached)
-                # OpenAI-compatible proxies/providers (e.g. OpenRouter, LiteLLM)
-                # expose cache writes via prompt_tokens_details.cache_write_tokens.
-                cache_write_tokens = (
-                    prompt_details.get("cache_write_tokens")
-                    if isinstance(prompt_details, dict)
-                    else getattr(prompt_details, "cache_write_tokens", None)
-                )
-
-            # Top-level cache_creation_input_tokens (e.g. Anthropic prompt caching)
-            cache_creation = (
-                usage.get("cache_creation_input_tokens")
-                if isinstance(usage, dict)
-                else getattr(usage, "cache_creation_input_tokens", None)
-            )
-            # Prefer top-level cache_creation_input_tokens over nested
-            # prompt_tokens_details.cache_write_tokens if both are present.
-            resolved_cache_write = (
-                cache_creation if cache_creation is not None else cache_write_tokens
-            )
-            if resolved_cache_write is not None:
-                span.set_attribute(
-                    GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, resolved_cache_write
-                )
+            cache_write = get_cache_creation_token_count(usage)
+            if cache_write is not None:
+                span.set_attribute(GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS, cache_write)
                 # Dual-emit legacy attribute for one deprecation release.
                 span.set_attribute(
                     _LEGACY_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS,
-                    resolved_cache_write,
+                    cache_write,
                 )
-            # Top-level cache_read_input_tokens (e.g. Anthropic prompt caching)
-            cache_read = (
-                usage.get("cache_read_input_tokens")
-                if isinstance(usage, dict)
-                else getattr(usage, "cache_read_input_tokens", None)
-            )
+
+            cache_read = get_cache_read_token_count(usage)
+            if cache_read is not None:
+                span.set_attribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read)
+
+            cache_read = get_cache_read_token_count(usage)
             if cache_read is not None:
                 span.set_attribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read)
 
