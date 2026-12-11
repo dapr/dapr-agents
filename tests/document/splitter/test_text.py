@@ -11,6 +11,9 @@
 # limitations under the License.
 #
 
+import pytest
+
+from dapr_agents.document.splitter import base
 from dapr_agents.document.splitter.text import TextSplitter
 from dapr_agents.types.document import Document
 
@@ -179,3 +182,131 @@ def test_split_documents_does_not_jump_backwards_on_duplicate_phrases():
     assert chunks[2].metadata["end_index"] == source.find("repeated text") + len(
         "repeated text"
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("abcdefg", ["abcdefg"]),
+        ("首句。末尾没有标点", ["首句。", "末尾没有标点"]),
+        ("首句。末句。", ["首句。", "末句。"]),
+        ("。首句。末句。", ["。首句。", "末句。"]),
+        ("首句。。末句。", ["首句。", "。末句。"]),
+    ],
+)
+def test_split_regex_fallback_preserves_all_content(monkeypatch, text, expected):
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", False)
+    splitter = TextSplitter(chunk_size=4, chunk_overlap=0)
+
+    chunks = splitter.split(text)
+
+    assert chunks == expected
+    assert "".join(chunks) == text
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        (r"\d+", ["prefix12", "middle34", "tail"]),
+        (r"(\d+)", ["prefix12", "middle34", "tail"]),
+        (r"(\d)(\d)", ["prefix12", "middle34", "tail"]),
+        (r"(?=\d)", ["prefix", "1", "2middle", "3", "4tail"]),
+    ],
+)
+def test_split_custom_regex_preserves_unmatched_content(monkeypatch, pattern, expected):
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", False)
+    splitter = TextSplitter(chunk_size=4, chunk_overlap=0, fallback_regex=pattern)
+    text = "prefix12middle34tail"
+
+    chunks = splitter.split(text)
+
+    assert chunks == expected
+    assert "".join(chunks) == text
+
+
+def _exact_chunks(splitter, source):
+    source_document = Document(text=source, metadata={"source": "case"})
+    chunks = splitter.split_documents([source_document])
+    assert splitter.split(source) == [chunk.text for chunk in chunks]
+    assert all(chunk.metadata["source"] == "case" for chunk in chunks)
+    return [
+        (chunk.text, chunk.metadata["start_index"], chunk.metadata["end_index"])
+        for chunk in chunks
+    ]
+
+
+@pytest.mark.parametrize("start", ["。", "甲"])
+@pytest.mark.parametrize("size,overlap", [(2, 0), (3, 1)])
+def test_literal_tail_uses_actual_later_repetition(monkeypatch, start, size, overlap):
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", False)
+    splitter = TextSplitter(
+        chunk_size=size, chunk_overlap=overlap, fallback_regex=r"(\d+)"
+    )
+    result = _exact_chunks(splitter, f"{start}1。重。2。")
+    assert result == [(f"{start}1", 0, 2), ("。重。2", 2, 6), ("。", 6, 7)]
+
+
+def test_wholly_reused_previous_chunk_keeps_same_start(monkeypatch):
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", False)
+    splitter = TextSplitter(chunk_size=4, chunk_overlap=2, fallback_regex=r"(\d+)")
+    assert _exact_chunks(splitter, "。1。重。2尾") == [
+        ("。1", 0, 2),
+        ("。1。重。2", 0, 6),
+        ("尾", 6, 7),
+    ]
+
+
+def test_primary_repetition_has_offsets_from_actual_parts():
+    splitter = TextSplitter(chunk_size=3, chunk_overlap=0, separator="a")
+    assert _exact_chunks(splitter, "aaaaaaaa") == [
+        ("aaa", 0, 3),
+        ("aaa", 3, 6),
+        ("aa", 6, 8),
+    ]
+
+
+def test_word_sized_overlap_returns_character_extents():
+    splitter = TextSplitter(
+        chunk_size=3,
+        chunk_overlap=1,
+        chunk_size_function=lambda text: len(text.split()),
+    )
+    assert _exact_chunks(splitter, "one two three four five") == [
+        ("one two three ", 0, 14),
+        ("three four five", 8, 23),
+    ]
+
+
+def test_normalized_nltk_chunks_have_none_at_actual_nonliteral_location(monkeypatch):
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", True)
+    monkeypatch.setattr(base, "sent_tokenize", lambda _: ["A.", "B.", "A.", "B."])
+    splitter = TextSplitter(
+        chunk_size=4, chunk_overlap=0, separator="|", fallback_separators=[]
+    )
+    assert _exact_chunks(splitter, "A. B.A.B.") == [
+        ("A.B.", None, None),
+        ("A.B.", 5, 9),
+    ]
+
+
+def test_existing_subclass_custom_split_retains_inference_for_noncontiguous_pieces():
+    class Subclass(TextSplitter):
+        def split(self, text):
+            return ["sample long phrase", "long", "tail"]
+
+    splitter = Subclass(chunk_size=3, chunk_overlap=0)
+    assert _exact_chunks(splitter, "sample long phrase tail") == [
+        ("sample long phrase", 0, 18),
+        ("long", 7, 11),
+        ("tail", 19, 23),
+    ]
+
+
+def test_normalized_fallback_chunk_does_not_take_a_later_literal_span():
+    splitter = TextSplitter(chunk_size=4, chunk_overlap=0, separator="|")
+
+    assert _exact_chunks(splitter, "a  b a b z") == [
+        ("a b ", None, None),
+        ("a b ", 5, 9),
+        ("z", 9, 10),
+    ]
