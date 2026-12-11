@@ -94,20 +94,21 @@ def test_create_embedding_wire_payload_omits_null_optional_fields() -> None:
         )
 
     client = OpenAIEmbeddingClient(api_key="fake")
-    client._client = OpenAI(
-        api_key="fake",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
-    response = client.create_embedding("hello")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client._client = OpenAI(
+            api_key="fake",
+            http_client=http_client,
+        )
+        response = client.create_embedding("hello")
 
-    assert response.model == "text-embedding-ada-002"
-    assert wire_bodies == [
-        {
-            "model": "text-embedding-ada-002",
-            "input": "hello",
-            "encoding_format": "float",
-        }
-    ]
+        assert response.model == "text-embedding-ada-002"
+        assert wire_bodies == [
+            {
+                "model": "text-embedding-ada-002",
+                "input": "hello",
+                "encoding_format": "float",
+            }
+        ]
 
 
 def test_create_embedding_model_override_updates_request_and_log(
