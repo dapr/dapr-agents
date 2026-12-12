@@ -17,7 +17,7 @@ import asyncio
 import logging
 from typing import Any, Callable, List, Optional
 
-from a2a.helpers.proto_helpers import new_text_artifact
+from a2a.helpers.proto_helpers import new_text_artifact, new_text_part
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types.a2a_pb2 import (
@@ -26,7 +26,7 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskState,
 )
-from a2a.utils.constants import INTERRUPTED_TASK_STATES, TERMINAL_TASK_STATES
+from a2a.utils.constants import TERMINAL_TASK_STATES
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from dapr_agents.a2a.workflow_status import workflow_outcome
@@ -36,6 +36,18 @@ logger = logging.getLogger(__name__)
 _INDEX_KEY = "index"
 
 
+def _set_response(task: Task, text: str) -> None:
+    """Make the workflow output the ``response`` artifact of the task."""
+    for artifact in task.artifacts:
+        if artifact.name == "response":
+            # Text that was streamed before the process stopped, or before a
+            # question, is not the answer.
+            del artifact.parts[:]
+            artifact.parts.append(new_text_part(text))
+            return
+    task.artifacts.append(new_text_artifact(name="response", text=text))
+
+
 class DaprStateTaskStore(TaskStore):
     """
     Keeps A2A tasks in a Dapr state store.
@@ -43,7 +55,9 @@ class DaprStateTaskStore(TaskStore):
     The A2A SDK answers ``GetTask`` from its task store only. A task whose
     process stopped would stay ``working`` there for ever, so ``get`` reads
     the workflow state for an unfinished task that no executor in this
-    process follows, and writes the result back.
+    process follows, and writes the result back. This includes a task that
+    waits for an answer (``input-required``): its workflow can end with no
+    answer from the A2A client, for example when the question times out.
     """
 
     def __init__(
@@ -100,7 +114,6 @@ class DaprStateTaskStore(TaskStore):
         if (
             self._workflow_client is None
             or task.status.state in TERMINAL_TASK_STATES
-            or task.status.state in INTERRUPTED_TASK_STATES
             or self._is_active(task.id)
         ):
             return task
@@ -117,8 +130,10 @@ class DaprStateTaskStore(TaskStore):
         task_state, text = outcome
         task.status.state = task_state  # type: ignore[assignment]
         task.status.timestamp.GetCurrentTime()
-        if task_state == TaskState.TASK_STATE_COMPLETED and not task.artifacts:
-            task.artifacts.append(new_text_artifact(name="response", text=text))
+        # A question that the task waited on is closed now.
+        task.status.ClearField("message")
+        if task_state == TaskState.TASK_STATE_COMPLETED:
+            _set_response(task, text)
         self._save_sync(task)
         return task
 

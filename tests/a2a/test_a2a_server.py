@@ -540,8 +540,14 @@ async def test_stream_that_cannot_start_raises_and_stops_the_poll():
         runner=runner, agent=_agent(None), poll_interval_seconds=0.01, streaming=True
     )
 
+    from dapr_agents.a2a.executor import _ChunkForwarder, _StreamSession
+
+    session = _StreamSession(
+        runner.run_stream(None, payload={"task": "x"}, instance_id="t-1"),
+        _ChunkForwarder("t-1", None),
+    )
     with pytest.raises(RuntimeError, match="no stream listener"):
-        await executor._run_streaming("t-1", "Weather in Seattle?", None)
+        await executor._follow("t-1", session, first=True)
     assert runner.stream_closed
 
 
@@ -561,8 +567,135 @@ def test_stream_that_breaks_after_the_start_does_not_fail_the_task():
     assert _artifact_text(task) == "Sunny."
 
 
+# ---------------------------------------------------------------------------
+# Questions for the user (``ask_user`` -> input-required -> second message)
+# ---------------------------------------------------------------------------
+
+QUESTION = {
+    "request_id": "r-1",
+    "question": "Which city?",
+    "target_instance_id": None,  # set to the task id by the script
+    "timeout_seconds": 600,
+}
+
+
+class QuestionWorkflow(FakeWorkflowClient):
+    """
+    A workflow that runs until an event is raised for it, then is completed.
+
+    ``finish()`` ends it with no event, as a question that timed out does.
+    """
+
+    def __init__(self, final: str = "Sunny in Seattle.") -> None:
+        super().__init__([])
+        self.final = final
+        self.events: List[Dict[str, Any]] = []
+        self.done = False
+        self.status = "COMPLETED"
+
+    def get_workflow_state(self, instance_id: str, *, fetch_payloads: bool = True):
+        if not self.done:
+            return _workflow_state("RUNNING")
+        return _workflow_state(
+            self.status, {"role": "assistant", "content": self.final}
+        )
+
+    def raise_workflow_event(
+        self, instance_id: str, event_name: str, *, data: Any = None
+    ) -> None:
+        self.events.append(
+            {"instance_id": instance_id, "event_name": event_name, "data": data}
+        )
+        self.done = True
+
+    def terminate_workflow(self, instance_id: str, *, output: Any = None) -> None:
+        super().terminate_workflow(instance_id, output=output)
+        self.status = "TERMINATED"
+        self.done = True
+
+    def finish(self) -> None:
+        self.done = True
+
+
+class QuestionRunner(FakeRunner):
+    """``run_stream`` asks one question, waits for the workflow, then answers."""
+
+    def __init__(self, wf_client: QuestionWorkflow) -> None:
+        super().__init__(wf_client)
+        self.stream_closed = False
+
+    async def run_stream(self, agent: Any, payload: Any = None, **kwargs: Any):
+        import asyncio
+
+        from dapr_agents.types.streaming import StreamChunkType as T
+
+        instance_id = kwargs["instance_id"]
+        self.runs.append({"payload": payload, **kwargs})
+        try:
+            yield _chunk(T.CONTENT_DELTA, instance_id, 1, text="Let me ask.")
+            yield _chunk(
+                T.USER_INPUT_REQUESTED,
+                instance_id,
+                2,
+                event_data={**QUESTION, "target_instance_id": instance_id},
+            )
+            while not self._wf_client.done:
+                await asyncio.sleep(0.005)
+            yield _chunk(T.CONTENT_DELTA, instance_id, 3, turn=2, text="Sunny ")
+            yield _chunk(T.CONTENT_DELTA, instance_id, 4, turn=2, text="in Seattle.")
+            yield _chunk(T.SESSION_COMPLETE, instance_id, 5, turn=2)
+        finally:
+            self.stream_closed = True
+
+
+def _question_agent(store: DictStateStore, pending: Optional[Dict[str, Any]]) -> Any:
+    """An agent whose workflow state lists ``pending`` as its open questions."""
+    agent = _agent(store)
+    if pending is not None:
+        agent._infra = SimpleNamespace(
+            get_state=lambda instance_id: SimpleNamespace(pending_inputs=pending)
+        )
+    return agent
+
+
+def _question_app(runner: FakeRunner, agent: Any) -> FastAPI:
+    app = FastAPI()
+    mount_a2a_routes(
+        fastapi_app=app,
+        runner=runner,
+        agent=agent,
+        config=A2AServerConfig(streaming=True, poll_interval_seconds=0.01),
+    )
+    return app
+
+
+def _reply(client: TestClient, task: Dict[str, Any], text: str) -> Dict[str, Any]:
+    result = _rpc(
+        client,
+        "SendMessage",
+        {
+            "message": {
+                "messageId": "m-2",
+                "taskId": task["id"],
+                "role": "ROLE_USER",
+                "parts": [{"text": text}],
+            }
+        },
+    )
+    return result["task"]
+
+
+def _wait_until(condition: Any, seconds: float = 2.0) -> None:
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met"
+        time.sleep(0.01)
+
+
 @pytest.mark.asyncio
-async def test_question_for_the_user_is_sent_as_a_working_status():
+async def test_forwarder_returns_the_question_and_sends_no_event():
     from a2a.server.tasks import TaskUpdater
 
     from dapr_agents.a2a.executor import _ChunkForwarder
@@ -571,7 +704,7 @@ async def test_question_for_the_user_is_sent_as_a_working_status():
     queue = RecordingQueue()
     forwarder = _ChunkForwarder("t-1", TaskUpdater(queue, "t-1", "ctx-1"))
 
-    await forwarder.handle(
+    question = await forwarder.handle(
         _chunk(
             T.USER_INPUT_REQUESTED,
             "t-1",
@@ -579,8 +712,156 @@ async def test_question_for_the_user_is_sent_as_a_working_status():
             event_data={"request_id": "r-1", "question": "Which city?"},
         )
     )
+    from_child = await forwarder.handle(
+        _chunk(
+            T.USER_INPUT_REQUESTED,
+            "t-1",
+            2,
+            depth=1,
+            event_data={"request_id": "r-2", "question": "Which day?"},
+        )
+    )
 
-    assert forwarder.streamed is None
-    status = queue.events[-1].status
-    assert status.state == TaskState.TASK_STATE_WORKING
-    assert status.message.parts[0].text == "Which city?"
+    assert question == {"request_id": "r-1", "question": "Which city?"}
+    assert from_child is None
+    assert queue.events == []
+
+
+def test_question_makes_the_task_input_required_and_a_second_message_answers_it():
+    wf_client = QuestionWorkflow()
+    runner = QuestionRunner(wf_client)
+    app = _question_app(runner, _question_agent(DictStateStore(), None))
+
+    with TestClient(app) as client:
+        task = _send(client, "Weather?")
+
+        assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert task["status"]["message"]["parts"][0]["text"] == "Which city?"
+        assert wf_client.events == []
+        assert not runner.stream_closed
+
+        done = _reply(client, task, "Seattle")
+
+    # The client sent only the text. The ids come from the question.
+    assert wf_client.events == [
+        {
+            "instance_id": task["id"],
+            "event_name": "user_input_response:r-1",
+            "data": "Seattle",
+        }
+    ]
+    assert done["id"] == task["id"]
+    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+    # The text after the answer came from the same stream.
+    assert _artifact_text(done) == "Sunny in Seattle."
+    assert runner.stream_closed
+    assert len(runner.runs) == 1
+
+
+def test_answer_after_a_restart_uses_the_question_in_the_workflow_state():
+    store = DictStateStore()
+    wf_client = QuestionWorkflow()
+    pending = {"r-1": {**QUESTION, "target_instance_id": "wf-child"}}
+
+    with TestClient(
+        _question_app(QuestionRunner(wf_client), _question_agent(store, pending))
+    ) as client:
+        task = _send(client, "Weather?")
+    assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+
+    # A new process: same state store, no stream for the task.
+    runner = QuestionRunner(wf_client)
+    with TestClient(_question_app(runner, _question_agent(store, pending))) as client:
+        done = _reply(client, task, "Seattle")
+
+    assert wf_client.events == [
+        {
+            "instance_id": "wf-child",
+            "event_name": "user_input_response:r-1",
+            "data": "Seattle",
+        }
+    ]
+    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _artifact_text(done) == "Sunny in Seattle."
+    assert runner.runs == []
+
+
+def test_answer_that_is_too_long_keeps_the_question_open():
+    from dapr_agents.tool.workflow.ask_user_tool import ASK_USER_ANSWER_MAX_LEN
+
+    wf_client = QuestionWorkflow()
+    app = _question_app(
+        QuestionRunner(wf_client), _question_agent(DictStateStore(), None)
+    )
+
+    with TestClient(app) as client:
+        task = _send(client, "Weather?")
+        again = _reply(client, task, "x" * (ASK_USER_ANSWER_MAX_LEN + 1))
+
+        assert again["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert "longer than" in again["status"]["message"]["parts"][0]["text"]
+        assert wf_client.events == []
+
+        done = _reply(client, task, "Seattle")
+
+    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert [event["data"] for event in wf_client.events] == ["Seattle"]
+
+
+def test_message_for_a_closed_question_is_not_given_to_the_workflow():
+    wf_client = QuestionWorkflow()
+    # The agent's record has no open question: it timed out.
+    app = _question_app(
+        QuestionRunner(wf_client), _question_agent(DictStateStore(), {})
+    )
+
+    with TestClient(app) as client:
+        task = _send(client, "Weather?")
+        assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        wf_client.status = "RUNNING"
+        wf_client.done = True  # the stream continues, the workflow still runs
+
+        import threading
+
+        threading.Timer(0.1, lambda: setattr(wf_client, "status", "COMPLETED")).start()
+        done = _reply(client, task, "Seattle")
+
+    assert wf_client.events == []
+    assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _artifact_text(done) == "Sunny in Seattle."
+
+
+def test_workflow_that_ends_with_no_answer_closes_the_stream_and_the_task():
+    wf_client = QuestionWorkflow(final="I could not get the city.")
+    runner = QuestionRunner(wf_client)
+    app = _question_app(runner, _question_agent(DictStateStore(), None))
+
+    with TestClient(app) as client:
+        task = _send(client, "Weather?")
+        assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+
+        wf_client.finish()  # the question timed out and the agent gave up
+        _wait_until(lambda: runner.stream_closed)
+
+        fetched = _rpc(client, "GetTask", {"id": task["id"]})
+
+    assert fetched["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert "message" not in fetched["status"]
+    # The text that was streamed before the question is not the answer.
+    assert _artifact_text(fetched) == "I could not get the city."
+    assert wf_client.events == []
+
+
+def test_cancel_of_a_task_that_waits_for_an_answer_closes_the_stream():
+    wf_client = QuestionWorkflow()
+    runner = QuestionRunner(wf_client)
+    app = _question_app(runner, _question_agent(DictStateStore(), None))
+
+    with TestClient(app) as client:
+        task = _send(client, "Weather?")
+        canceled = _rpc(client, "CancelTask", {"id": task["id"]})
+
+    assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+    assert wf_client.terminated == [task["id"]]
+    assert runner.stream_closed
+    assert wf_client.events == []
