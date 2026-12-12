@@ -143,13 +143,14 @@ def test_providers_with_streaming_contains_all_supported():
         "huggingface",
         "iflytek",
         "atlascloud",
+        "atlara",
     }
     assert set(PROVIDERS_WITH_STREAMING) == expected
 
 
 @pytest.mark.parametrize(
     "provider",
-    ["openai", "nvidia", "litellm", "iflytek", "atlascloud", "huggingface"],
+    ["openai", "nvidia", "litellm", "iflytek", "atlascloud", "atlara", "huggingface"],
 )
 def test_stream_handler_choice_delta_providers(provider: str):
     """StreamHandler routes choice-delta providers through consolidated processing."""
