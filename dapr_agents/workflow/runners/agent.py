@@ -20,6 +20,7 @@ import os
 import uuid
 from threading import Lock, Thread
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Callable,
@@ -63,6 +64,9 @@ from dapr_agents.workflow.utils.registration import (
     register_message_routes,
 )
 from dapr_agents.workflow.utils.subscription import TTLDedupeBackend
+
+if TYPE_CHECKING:
+    from dapr_agents.a2a.config import A2AServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -918,6 +922,7 @@ class AgentRunner(WorkflowRunner):
         fetch_status_payloads: bool = True,
         delivery_mode: Literal["sync", "async"] = "sync",
         queue_maxsize: int = 1024,
+        a2a: Union[bool, "A2AServerConfig", None] = None,
     ) -> FastAPI:
         """
         Host the agent as a service: subscribe to pub/sub triggers and expose HTTP endpoints.
@@ -935,6 +940,9 @@ class AgentRunner(WorkflowRunner):
             fetch_status_payloads: Include payloads when fetching workflow status.
             delivery_mode: Delivery mode forwarded to `subscribe`.
             queue_maxsize: Queue size forwarded to `subscribe` for async delivery.
+            a2a: Also expose the agent over the A2A protocol (an Agent Card and a
+                JSON-RPC endpoint). Pass `True` for the defaults or an
+                `A2AServerConfig`. Needs the `a2a` extra.
 
         Returns:
             The FastAPI application with the workflow routes.
@@ -966,6 +974,19 @@ class AgentRunner(WorkflowRunner):
             )
 
         self._mount_hitl_routes(fastapi_app=fastapi_app, agent=agent)
+
+        if a2a:
+            try:
+                from dapr_agents.a2a import mount_a2a_routes
+            except ImportError as exc:
+                raise RuntimeError(
+                    "AgentRunner.serve(a2a=...) needs the A2A SDK; "
+                    'install it with `pip install "dapr-agents[a2a]"`.'
+                ) from exc
+
+            mount_a2a_routes(
+                fastapi_app=fastapi_app, runner=self, agent=agent, config=a2a
+            )
 
         auto_run = app is None
         if auto_run:
