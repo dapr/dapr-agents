@@ -14,6 +14,7 @@
 from typing import TYPE_CHECKING, Any
 
 from .anthropic.chat import AnthropicChatClient
+from .atlara.chat import AtlaraChatClient
 from .atlascloud.chat import AtlasCloudChatClient
 from .dapr import DaprChatClient
 from .elevenlabs import ElevenLabsSpeechClient
@@ -38,6 +39,7 @@ __all__ = [
     "ElevenLabsSpeechClient",
     "DaprChatClient",
     "AnthropicChatClient",
+    "AtlaraChatClient",
     "AtlasCloudChatClient",
     "LiteLLMChatClient",
 ]

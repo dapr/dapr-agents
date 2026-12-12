@@ -224,7 +224,7 @@ def to_function_call_definition(
     Generates a dictionary representing a function call specification, supporting various API formats.
 
     - For format_type in ("openai", "nvidia", "huggingface", "dapr", "litellm", "iflytek",
-      "atlascloud"), produces
+      "atlascloud", "atlara"), produces
       an OpenAI-style tool definition (type="function", function={…}).
     - For "claude", produces a Claude-style {name, description, input_schema}.
     - (Gemini omitted here—call to_gemini_function_call_definition if you need it.)
@@ -236,8 +236,8 @@ def to_function_call_definition(
         description (str): A brief description of what the function does.
         args_schema (BaseModel): The Pydantic model describing the function's parameters.
         format_type (str, optional): Which API flavor to target:
-            - "openai", "nvidia", "huggingface", "dapr", "litellm", "iflytek", and "atlascloud" all
-              share the same OpenAI-style schema.
+            - "openai", "nvidia", "huggingface", "dapr", "litellm", "iflytek", "atlascloud", and
+              "atlara" all share the same OpenAI-style schema.
             - "claude" uses Anthropic's format.
           Defaults to "openai".
         use_deprecated (bool): If True and format_type is OpenAI,
@@ -260,6 +260,7 @@ def to_function_call_definition(
         "litellm",
         "iflytek",
         "atlascloud",
+        "atlara",
     ):
         return to_openai_function_call_definition(
             name, description, args_schema, use_deprecated
@@ -285,7 +286,7 @@ def validate_and_format_tool(
     Validates and formats a tool definition dict for the specified API style.
 
     - For tool_format in ("openai", "azure_openai", "nvidia", "huggingface", "litellm", "iflytek",
-      "atlascloud"),
+      "atlascloud", "atlara"),
       uses OAIToolDefinition (or OAIFunctionDefinition if use_deprecated=True).
     - For "claude" or "anthropic", uses ClaudeToolDefinition.
     - For "llama", treats as an OAIFunctionDefinition.
@@ -313,6 +314,7 @@ def validate_and_format_tool(
             "litellm",
             "iflytek",
             "atlascloud",
+            "atlara",
         ):
             validated = (
                 OAIFunctionDefinition(**tool)
