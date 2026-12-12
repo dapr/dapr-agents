@@ -290,19 +290,19 @@ class DurableAgentExecutor(AgentExecutor):
 
     async def _finish(self, updater: TaskUpdater, outcome: _Finished) -> None:
         """Report the result of a finished workflow on the task."""
-        task_state, result, streamed = outcome
+        task_state, result, _ = outcome
         if task_state == TaskState.TASK_STATE_COMPLETED:
             # Chunks are best effort. The workflow output is the answer, so
-            # it replaces the streamed artifact when the two are different.
+            # it always replaces the streamed artifact: the stored task then
+            # holds the answer as one part, not one part for each chunk.
             # The artifact id is fixed: text that was streamed before a
             # restart is replaced too.
-            if streamed != result:
-                await updater.add_artifact(
-                    [new_text_part(result)],
-                    artifact_id=RESPONSE_ARTIFACT_ID,
-                    name="response",
-                    append=False,
-                )
+            await updater.add_artifact(
+                [new_text_part(result)],
+                artifact_id=RESPONSE_ARTIFACT_ID,
+                name="response",
+                append=False,
+            )
             await updater.complete()
         elif task_state == TaskState.TASK_STATE_CANCELED:
             await updater.cancel()

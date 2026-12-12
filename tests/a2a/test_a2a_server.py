@@ -476,12 +476,44 @@ def test_send_streaming_message_sends_the_text_as_artifact_chunks():
         for event in events
         if "artifactUpdate" in event
     ]
+    # The last artifact update is the workflow output as one part. It
+    # replaces the chunks (append is false), then the task completes.
     assert chunks == [
         ("I will look it up.", False),
         ("Sunny ", False),
         ("in Seattle.", True),
+        ("Sunny in Seattle.", False),
     ]
+    assert "artifactUpdate" in events[-2]
     assert events[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+def test_streamed_answer_is_stored_as_one_part():
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    words = ["It ", "is ", "sunny ", "in ", "Seattle."]
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient(_completed("".join(words))),
+        lambda instance_id: [
+            _chunk(T.START, instance_id, 1),
+            *[
+                _chunk(T.CONTENT_DELTA, instance_id, 2 + i, text=word)
+                for i, word in enumerate(words)
+            ],
+            _chunk(T.TURN_COMPLETE, instance_id, 7),
+            _chunk(T.SESSION_COMPLETE, instance_id, 8),
+        ],
+    )
+
+    with TestClient(_streaming_app(runner)) as client:
+        task = _send(client, "Weather in Seattle?")
+        fetched = _rpc(client, "GetTask", {"id": task["id"]})
+
+    for stored in (task, fetched):
+        assert stored["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert len(stored["artifacts"]) == 1
+        assert stored["artifacts"][0]["artifactId"] == "response"
+        assert stored["artifacts"][0]["parts"] == [{"text": "It is sunny in Seattle."}]
 
 
 def test_workflow_output_replaces_streamed_text_that_is_different():
