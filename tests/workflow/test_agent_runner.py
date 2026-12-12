@@ -163,3 +163,29 @@ def test_serve_without_broadcast_topic():
     finally:
         runner.shutdown(agent)
         agent.stop()
+
+
+def test_serve_with_a2a_mounts_card_and_rpc_endpoint():
+    pytest.importorskip("a2a")
+    agent = _make_agent_without_broadcast_topic("A2AServeAgent")
+    runner = _make_runner()
+    try:
+        app = runner.serve(agent, app=FastAPI(), a2a=True)
+        paths = {getattr(route, "path", None) for route in app.routes}
+        assert "/.well-known/agent-card.json" in paths
+        assert "/a2a" in paths
+    finally:
+        runner.shutdown(agent)
+        agent.stop()
+
+
+def test_serve_without_a2a_mounts_no_a2a_routes():
+    agent = _make_agent_without_broadcast_topic("NoA2AServeAgent")
+    runner = _make_runner()
+    try:
+        app = runner.serve(agent, app=FastAPI())
+        paths = {getattr(route, "path", None) for route in app.routes}
+        assert "/.well-known/agent-card.json" not in paths
+    finally:
+        runner.shutdown(agent)
+        agent.stop()
