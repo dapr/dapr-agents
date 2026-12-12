@@ -45,6 +45,22 @@ class A2AServerConfig(BaseModel):
         default="1.0.0",
         description="Agent version written on the generated card.",
     )
+    streaming: bool = Field(
+        default=False,
+        description=(
+            "Run each task through ``AgentRunner.run_stream`` and send the "
+            "agent's text to the A2A client while it is produced. The agent "
+            "streaming that this uses is alpha."
+        ),
+    )
+    stream_drain_seconds: float = Field(
+        default=5.0,
+        ge=0,
+        description=(
+            "With ``streaming``: how long to wait for the last chunks after "
+            "the workflow is finished."
+        ),
+    )
     poll_interval_seconds: float = Field(
         default=1.0,
         gt=0,

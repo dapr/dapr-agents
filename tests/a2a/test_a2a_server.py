@@ -311,3 +311,276 @@ async def test_cancel_terminates_the_workflow():
     assert wf_client.terminated == ["t-1"]
     assert terminated == ["t-1"]
     assert queue.events[-1].status.state == TaskState.TASK_STATE_CANCELED
+
+
+# ---------------------------------------------------------------------------
+# Streaming (``A2AServerConfig(streaming=True)``)
+# ---------------------------------------------------------------------------
+
+
+def _chunk(
+    kind: Any,
+    instance_id: str,
+    sequence: int,
+    *,
+    turn: int = 1,
+    text: Optional[str] = None,
+    depth: int = 0,
+    event_data: Optional[Dict[str, Any]] = None,
+) -> Any:
+    from dapr_agents.types.streaming import AgentStreamChunk, StreamDelta
+
+    return AgentStreamChunk(
+        sequence=sequence,
+        type=kind,
+        agent="Weather Agent",
+        workflow_instance_id=instance_id if depth == 0 else "child-1",
+        root_instance_id=instance_id,
+        turn=turn,
+        depth=depth,
+        delta=StreamDelta(content=text) if text is not None else None,
+        event_data=event_data,
+    )
+
+
+class FakeStreamingRunner(FakeRunner):
+    """``run_stream`` yields the chunks that ``script`` builds for the task id."""
+
+    def __init__(
+        self,
+        wf_client: FakeWorkflowClient,
+        script: Any,
+        *,
+        never_ends: bool = False,
+        fails: bool = False,
+    ) -> None:
+        super().__init__(wf_client)
+        self._script = script
+        self._never_ends = never_ends
+        self._fails = fails
+        self.stream_closed = False
+
+    async def run_stream(self, agent: Any, payload: Any = None, **kwargs: Any):
+        import asyncio
+
+        self.runs.append({"payload": payload, **kwargs})
+        try:
+            if self._fails:
+                raise RuntimeError("no stream listener")
+            for chunk in self._script(kwargs["instance_id"]):
+                yield chunk
+                await asyncio.sleep(0)
+            if self._never_ends:
+                await asyncio.Event().wait()
+        finally:
+            self.stream_closed = True
+
+
+def _two_turn_script(instance_id: str) -> List[Any]:
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    return [
+        _chunk(T.START, instance_id, 1),
+        _chunk(T.CONTENT_DELTA, instance_id, 2, text="I will look it up."),
+        _chunk(T.TURN_COMPLETE, instance_id, 3),
+        _chunk(T.CONTENT_DELTA, "x", 4, turn=1, text="from a child", depth=1),
+        _chunk(T.CONTENT_DELTA, instance_id, 5, turn=2, text="Sunny "),
+        _chunk(T.CONTENT_DELTA, instance_id, 6, turn=2, text="in Seattle."),
+        _chunk(T.TURN_COMPLETE, instance_id, 7, turn=2),
+        _chunk(T.SESSION_COMPLETE, instance_id, 8, turn=2),
+    ]
+
+
+def _streaming_app(runner: FakeRunner, **settings: Any) -> FastAPI:
+    app = FastAPI()
+    mount_a2a_routes(
+        fastapi_app=app,
+        runner=runner,
+        agent=_agent(DictStateStore()),
+        config=A2AServerConfig(streaming=True, poll_interval_seconds=0.01, **settings),
+    )
+    return app
+
+
+def _artifact_text(task: Dict[str, Any]) -> str:
+    assert len(task["artifacts"]) == 1, task["artifacts"]
+    assert task["artifacts"][0]["artifactId"] == "response"
+    return "".join(part["text"] for part in task["artifacts"][0]["parts"])
+
+
+def _completed(content: str) -> List[Any]:
+    return [
+        _workflow_state("RUNNING"),
+        _workflow_state("COMPLETED", {"role": "assistant", "content": content}),
+    ]
+
+
+def test_card_says_streaming_when_it_is_enabled():
+    card = build_agent_card(_agent(None), A2AServerConfig(streaming=True))
+
+    assert card.capabilities.streaming is True
+
+
+def test_streamed_task_keeps_the_text_of_the_last_turn():
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient(_completed("Sunny in Seattle.")), _two_turn_script
+    )
+
+    with TestClient(_streaming_app(runner)) as client:
+        task = _send(client, "Weather in Seattle?")
+
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _artifact_text(task) == "Sunny in Seattle."
+    assert runner.runs == [
+        {"payload": {"task": "Weather in Seattle?"}, "instance_id": task["id"]}
+    ]
+    assert runner.stream_closed
+
+
+def test_send_streaming_message_sends_the_text_as_artifact_chunks():
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient(_completed("Sunny in Seattle.")), _two_turn_script
+    )
+    events: List[Dict[str, Any]] = []
+
+    with TestClient(_streaming_app(runner)) as client:
+        with client.stream(
+            "POST",
+            "/a2a",
+            json={
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "SendStreamingMessage",
+                "params": {
+                    "message": {
+                        "messageId": "m-1",
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "Weather in Seattle?"}],
+                    }
+                },
+            },
+            headers=A2A_HEADERS,
+        ) as response:
+            assert response.status_code == 200
+            for line in response.iter_lines():
+                if line.startswith("data:"):
+                    body = json.loads(line[len("data:") :])
+                    assert "error" not in body, body
+                    events.append(body["result"])
+
+    chunks = [
+        (
+            event["artifactUpdate"]["artifact"]["parts"][0]["text"],
+            event["artifactUpdate"].get("append", False),
+        )
+        for event in events
+        if "artifactUpdate" in event
+    ]
+    assert chunks == [
+        ("I will look it up.", False),
+        ("Sunny ", False),
+        ("in Seattle.", True),
+    ]
+    assert events[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+def test_workflow_output_replaces_streamed_text_that_is_different():
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient(_completed("Rain in Seattle.")), _two_turn_script
+    )
+
+    with TestClient(_streaming_app(runner)) as client:
+        task = _send(client, "Weather in Seattle?")
+
+    assert _artifact_text(task) == "Rain in Seattle."
+
+
+def test_stream_with_no_text_uses_the_workflow_output():
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient(_completed("Sunny.")),
+        lambda instance_id: [
+            _chunk(T.START, instance_id, 1),
+            _chunk(T.TURN_COMPLETE, instance_id, 2),
+            _chunk(T.SESSION_COMPLETE, instance_id, 3),
+        ],
+    )
+
+    with TestClient(_streaming_app(runner)) as client:
+        task = _send(client, "Weather in Seattle?")
+
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert task["artifacts"][0]["parts"][0]["text"] == "Sunny."
+
+
+def test_failed_workflow_ends_a_stream_that_does_not_end():
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    runner = FakeStreamingRunner(
+        FakeWorkflowClient([_workflow_state("RUNNING"), _workflow_state("FAILED")]),
+        lambda instance_id: [_chunk(T.START, instance_id, 1)],
+        never_ends=True,
+    )
+
+    with TestClient(_streaming_app(runner, stream_drain_seconds=0.05)) as client:
+        task = _send(client, "Weather in Seattle?")
+
+    assert task["status"]["state"] == "TASK_STATE_FAILED"
+    assert runner.stream_closed
+
+
+@pytest.mark.asyncio
+async def test_stream_that_cannot_start_raises_and_stops_the_poll():
+    from dapr_agents.a2a import DurableAgentExecutor
+
+    wf_client = FakeWorkflowClient([None])
+    runner = FakeStreamingRunner(wf_client, lambda instance_id: [], fails=True)
+    executor = DurableAgentExecutor(
+        runner=runner, agent=_agent(None), poll_interval_seconds=0.01, streaming=True
+    )
+
+    with pytest.raises(RuntimeError, match="no stream listener"):
+        await executor._run_streaming("t-1", "Weather in Seattle?", None)
+    assert runner.stream_closed
+
+
+def test_stream_that_breaks_after_the_start_does_not_fail_the_task():
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    def script(instance_id: str) -> Any:
+        yield _chunk(T.CONTENT_DELTA, instance_id, 1, text="Sun")
+        raise RuntimeError("listener closed")
+
+    runner = FakeStreamingRunner(FakeWorkflowClient(_completed("Sunny.")), script)
+
+    with TestClient(_streaming_app(runner)) as client:
+        task = _send(client, "Weather in Seattle?")
+
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _artifact_text(task) == "Sunny."
+
+
+@pytest.mark.asyncio
+async def test_question_for_the_user_is_sent_as_a_working_status():
+    from a2a.server.tasks import TaskUpdater
+
+    from dapr_agents.a2a.executor import _ChunkForwarder
+    from dapr_agents.types.streaming import StreamChunkType as T
+
+    queue = RecordingQueue()
+    forwarder = _ChunkForwarder("t-1", TaskUpdater(queue, "t-1", "ctx-1"))
+
+    await forwarder.handle(
+        _chunk(
+            T.USER_INPUT_REQUESTED,
+            "t-1",
+            1,
+            event_data={"request_id": "r-1", "question": "Which city?"},
+        )
+    )
+
+    assert forwarder.streamed is None
+    status = queue.events[-1].status
+    assert status.state == TaskState.TASK_STATE_WORKING
+    assert status.message.parts[0].text == "Which city?"

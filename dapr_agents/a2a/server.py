@@ -56,6 +56,8 @@ def mount_a2a_routes(
         runner=runner,
         agent=agent,
         poll_interval_seconds=settings.poll_interval_seconds,
+        streaming=settings.streaming,
+        stream_drain_seconds=settings.stream_drain_seconds,
     )
 
     state_store = getattr(agent, "state_store", None)

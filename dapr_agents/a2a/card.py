@@ -36,7 +36,8 @@ def build_agent_card(agent: Any, config: A2AServerConfig) -> AgentCard:
         config: A2A server settings (base URL, RPC path, version).
 
     Returns:
-        A card with one skill, text in and text out, and no streaming.
+        A card with one skill, text in and text out. The card says that the
+        agent streams when ``config.streaming`` is set.
     """
     name = str(getattr(agent, "name", "") or "dapr-agent")
     profile = getattr(agent, "profile", None)
@@ -55,7 +56,9 @@ def build_agent_card(agent: Any, config: A2AServerConfig) -> AgentCard:
                 protocol_version="1.0",
             )
         ],
-        capabilities=AgentCapabilities(streaming=False, push_notifications=False),
+        capabilities=AgentCapabilities(
+            streaming=config.streaming, push_notifications=False
+        ),
         default_input_modes=_TEXT_MODES,
         default_output_modes=_TEXT_MODES,
         skills=[
