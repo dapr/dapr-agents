@@ -142,16 +142,21 @@ class DaprAgentsOtel:
             raise ValueError(
                 "OTLP endpoint must be set either in the environment variable OTEL_EXPORTER_OTLP_ENDPOINT or in the constructor."
             )
-        if endpoint.startswith("https://"):
+        if endpoint.lower().startswith("https://"):
             raise NotImplementedError(
                 "OTLP over HTTPS is not supported. Please use HTTP."
             )
 
+        # A trailing slash (e.g. OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318/)
+        # must not turn the signal path into "//v1/<type>".
+        endpoint = endpoint.rstrip("/")
         endpoint = (
             endpoint
             if endpoint.endswith(f"/v1/{telemetry_type}")
             else f"{endpoint}/v1/{telemetry_type}"
         )
-        endpoint = endpoint if endpoint.startswith("http://") else f"http://{endpoint}"
+        endpoint = (
+            endpoint if endpoint.lower().startswith("http://") else f"http://{endpoint}"
+        )
 
         return endpoint
