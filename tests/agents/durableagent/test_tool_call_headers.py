@@ -180,7 +180,11 @@ def run_tool_calls(agent: DurableAgent, ctx) -> List:
 
 
 def activity_ctx(tags: Optional[Dict[str, str]], workflow_id: str = "run-1"):
-    """A run_tool activity context; ``tags=None`` means no propagated history."""
+    """A run_tool activity context; ``tags=None`` means no propagated history.
+
+    The history holds the run's start event alone, as START_EVENT_ONLY
+    propagation delivers it.
+    """
     history = None
     if tags is not None:
         started = SimpleNamespace(
@@ -224,7 +228,7 @@ def test_run_tool_requests_propagation_when_configured(mock_llm, mock_ctx, mode)
 
     assert calls, "no run_tool activity was scheduled"
     for c in calls:
-        assert c[1]["propagation"] is PropagationScope.OWN_HISTORY
+        assert c[1]["propagation"] is PropagationScope.START_EVENT_ONLY
 
 
 @pytest.mark.parametrize(
@@ -264,6 +268,25 @@ def test_run_tool_sends_headers_derived_from_the_start_event(mock_llm):
     content = run_echo_tool(agent, activity_ctx({GRANT_TAG: "g-123"}))
 
     assert json.loads(content) == {"x-execution": "exec-1", "x-grant": "g-123"}
+
+
+def test_start_event_only_history_yields_the_same_headers_as_own_history(mock_llm):
+    agent = make_agent(mock_llm, tool_call_headers=grant_headers)
+    start_only = activity_ctx({GRANT_TAG: "g-123"})
+    start_event = start_only.get_propagated_history().get_events_by_instance_id(
+        "run-1"
+    )[0]
+    other_event = SimpleNamespace(HasField=lambda name: name == "taskScheduled")
+    own_history = activity_ctx({GRANT_TAG: "g-123"})
+    own_history.get_propagated_history.return_value = SimpleNamespace(
+        get_events_by_instance_id=lambda instance_id: [start_event] + [other_event] * 50
+    )
+
+    from_start_only = json.loads(run_echo_tool(agent, start_only))
+    from_own_history = json.loads(run_echo_tool(agent, own_history))
+
+    assert from_start_only == {"x-execution": "exec-1", "x-grant": "g-123"}
+    assert from_start_only == from_own_history
 
 
 def test_run_tool_sends_no_headers_when_the_start_event_lacks_the_tag(mock_llm):
