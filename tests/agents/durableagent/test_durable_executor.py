@@ -813,6 +813,56 @@ class TestConsumeExecutor:
         assert "partial" in assistant_contents
 
 
+class TestExecutorObserverLifecycle:
+    """The observer holds a span and the invocation marker until ``finish``."""
+
+    def test_observer_finished_when_run_setup_fails(self):
+        from opentelemetry.sdk.trace import TracerProvider
+
+        from dapr_agents.observability.utils import is_root_agent_invocation
+        from dapr_agents.observability.wrappers.executor import (
+            TracingExecutorObserver,
+        )
+
+        class _FailsToStart(AgentExecutorBase):
+            def run(self, prompt, *, session_id=None, context=None):  # type: ignore[override]
+                raise RuntimeError("cannot start")
+
+            async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+                return None
+
+        agent = _make_agent(_FailsToStart())
+        entry = AgentWorkflowEntry(
+            source="test",
+            triggering_workflow_instance_id=None,
+            messages=[],
+            tool_history=[],
+        )
+        agent._infra._state_model = entry
+        tracer = TracerProvider().get_tracer("test")
+        observers: List[TracingExecutorObserver] = []
+
+        def _observer(info: Any) -> TracingExecutorObserver:
+            observers.append(TracingExecutorObserver(tracer, info))
+            return observers[-1]
+
+        assert is_root_agent_invocation() is True
+        with (
+            patch.object(agent, "_executor_observer", side_effect=_observer),
+            patch.object(agent, "save_state"),
+            patch.object(agent._infra, "get_state", side_effect=lambda wid: entry),
+            pytest.raises(RuntimeError, match="cannot start"),
+        ):
+            asyncio.run(
+                agent._consume_executor({"task": "hi", "instance_id": "inst-1"})
+            )
+
+        assert len(observers) == 1
+        assert observers[0]._span.end_time is not None  # span was ended
+        assert observers[0]._scope is None  # marker released
+        assert is_root_agent_invocation() is True
+
+
 class TestRunExecutorActivity:
     """The public workflow-activity wrapper around _consume_executor."""
 

@@ -304,19 +304,25 @@ class DurableExecutorMixin:
                 description=resolve_agent_description(self),
             )
         )
-        recorder = ExecutorRunRecorder(
-            self,
-            instance_id=instance_id,
-            entry=entry,
-            round=round_,
-            emitter=emitter,
-            observer=observer,
-        )
-        recorder.set_session_id(session_id)
+        try:
+            recorder = ExecutorRunRecorder(
+                self,
+                instance_id=instance_id,
+                entry=entry,
+                round=round_,
+                emitter=emitter,
+                observer=observer,
+            )
+            recorder.set_session_id(session_id)
 
-        stream = executor.run(
-            task or "", session_id=session_id, context=payload.get("context")
-        )
+            stream = executor.run(
+                task or "", session_id=session_id, context=payload.get("context")
+            )
+        except BaseException as exc:
+            # The observer owns a span and the invocation marker from its
+            # creation; release both if setup fails before the run's finally.
+            observer.finish(exc)
+            raise
         failure: Optional[BaseException] = None
         state_conflict = False
         try:
