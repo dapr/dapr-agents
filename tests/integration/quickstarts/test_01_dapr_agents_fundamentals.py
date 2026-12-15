@@ -224,3 +224,33 @@ class TestHelloWorldQuickstart:
             f"STDERR:\n{result.stderr}"
         )
         assert len(result.stdout) > 0 or len(result.stderr) > 0
+
+    def test_09_durable_agent_retry(self, dapr_runtime):  # noqa: ARG002
+        """Test durable agent retry policy example (09_durable_agent_retry.py).
+
+        The LLM client fails its first two calls, so the call_llm activity must be
+        retried twice before the third attempt succeeds.
+        """
+        script_path = self.quickstart_dir / "09_durable_agent_retry.py"
+        result = run_quickstart_or_examples_script(
+            script_path,
+            cwd=self.quickstart_dir,
+            env=self.env,
+            timeout=180,
+            use_dapr=True,
+            app_id="durable-agent-retry",
+            resources_path=self.resources_path,
+        )
+
+        assert result.returncode == 0, (
+            f"Quickstart script '{script_path}' failed with return code {result.returncode}.\n"
+            f"STDOUT:\n{result.stdout}\n"
+            f"STDERR:\n{result.stderr}"
+        )
+        combined = result.stdout + result.stderr
+        assert "LLM call 2: simulated outage" in combined, (
+            f"Expected two simulated LLM failures. Got: {combined[:500]!r}..."
+        )
+        assert "LLM call 3: OK" in combined, (
+            f"Expected the third LLM attempt to succeed. Got: {combined[:500]!r}..."
+        )

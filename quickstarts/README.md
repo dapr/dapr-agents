@@ -25,6 +25,7 @@ You will learn how to:
 6. **[Orchestrate multiple agents inside a workflow](#6-workflow-with-agent-activities)**
 7. **[Enable distributed tracing for agents with Zipkin](#7-durable-agent-trace-zipkin)**
 8. **[Hot-reload agent configuration at runtime](#8-durable-agent-hot-reload)**
+9. **[Retry failed agent steps with a retry policy](#9-durable-agent-with-retry-policy)**
 
 These examples form the foundation of the Dapr Agents programming model and illustrate how LLM reasoning, tool execution, durable workflows, and agent coordination fit together.
 
@@ -423,7 +424,52 @@ The agent starts with its initial role (`Original Role`) and subscribes to the D
 
 ---
 
-# 9. MCPServer Auto-Discovery
+# 9. Durable Agent with Retry Policy
+
+This example shows how a `WorkflowRetryPolicy` lets a durable agent recover from a temporary LLM outage. The script uses `FlakyChatClient`, an LLM client whose first two calls fail on purpose.
+
+```bash
+uv run dapr run --app-id durable-agent-retry --resources-path resources -- python 09_durable_agent_retry.py
+```
+
+## Expected Behavior
+
+The first two LLM calls fail. The workflow engine retries the `call_llm` activity after 2 seconds, then after 4 seconds, and the third attempt succeeds:
+
+```text
+07:13:47 LLM call 1: simulated outage
+07:13:49 LLM call 2: simulated outage
+07:13:53 LLM call 3: OK
+...
+The current weather in London is 75°F.
+```
+
+The `user:` message is printed once per attempt, because each retry runs the whole `call_llm` activity again. The conversation is still stored only once.
+
+## How This Works
+
+1. `FlakyChatClient.generate()` raises an error. The `call_llm` activity doesn't catch it, so the activity fails.
+2. `DurableAgent(retry_policy=...)` applies the policy to every activity the agent runs. When an activity fails, the workflow engine waits, then runs that activity again. Activities that already completed are not run again.
+
+   | Field | Default | This example | Meaning |
+   |---|---|---|---|
+   | `max_attempts` | `3` | `3` | Total attempts per activity, including the first |
+   | `initial_backoff_seconds` | `5` | `2` | Wait before the first retry |
+   | `backoff_multiplier` | `1.5` | `2.0` | Each later wait is this many times longer |
+   | `max_backoff_seconds` | `30` | `10` | Longest single wait |
+   | `retry_timeout` | `None` | `None` | Optional time limit, in seconds, across all attempts |
+
+3. Only failures that escape an activity are retried, such as an error from the LLM call. Errors raised inside your tools are **not** retried: the `run_tool` activity catches them and passes them to the LLM as the tool result.
+4. If the `DAPR_API_MAX_RETRIES` environment variable is set, it overrides `max_attempts`.
+
+## How to Extend This Example
+
+- Set `failures=3` to make every attempt fail. The workflow instance then ends with status `FAILED`.
+- Change the policy values and watch how the gaps between the `LLM call` lines change.
+
+---
+
+# 10. MCPServer Auto-Discovery
 
 The MCPServer auto-discovery walkthrough — a `DurableAgent` that discovers MCP
 tools through the Dapr sidecar, plus the multi-server variant — has moved to
