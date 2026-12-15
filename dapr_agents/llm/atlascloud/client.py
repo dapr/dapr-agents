@@ -35,7 +35,7 @@ class AtlasCloudClientBase(LLMClientBase):
     api_key: Optional[str] = Field(
         default=None,
         description=(
-            "API key (from https://console.atlascloud.ai/api-keys) for authenticating "
+            "API key (from https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=dapr-agents) for authenticating "
             "with the Atlas Cloud API. If not provided, it will be sourced from the "
             "'ATLASCLOUD_API_KEY' environment variable."
         ),
