@@ -1056,10 +1056,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                         (
                                             "activity",
                                             lambda activity_input=activity_input: (
-                                                ctx.call_activity(
-                                                    self._activity_name(self.run_tool),
-                                                    input=activity_input,
-                                                    retry_policy=self._retry_policy,
+                                                self._schedule_run_tool(
+                                                    ctx, activity_input
                                                 )
                                             ),
                                             meta,
@@ -1071,11 +1069,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                         ctx.current_utc_datetime.isoformat()
                                     )
                                     activity_tasks.append(
-                                        ctx.call_activity(
-                                            self._activity_name(self.run_tool),
-                                            input=activity_input,
-                                            retry_policy=self._retry_policy,
-                                        )
+                                        self._schedule_run_tool(ctx, activity_input)
                                     )
 
                         all_tasks = workflow_tasks + activity_tasks
