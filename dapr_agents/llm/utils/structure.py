@@ -501,8 +501,8 @@ class StructureHandler:
         if part.get("type") == "array" and "items" in part:
             part["items"] = StructureHandler.expand_local_refs(part["items"], root)
 
-        # Process anyOf and allOf schemas
-        for key in ("anyOf", "allOf"):
+        # Process anyOf, allOf and oneOf schemas
+        for key in ("anyOf", "allOf", "oneOf"):
             if key in part and isinstance(part[key], list):
                 part[key] = [
                     StructureHandler.expand_local_refs(subschema, root)
@@ -523,6 +523,8 @@ class StructureHandler:
         - Ensures all `array` schemas define `items`.
         - Converts optional integers and floats to `anyOf: [{"type": T}, {"type": "null"}]`.
         - Prevents the use of `anyOf` at the root level of an array.
+        - Rewrites `oneOf` (emitted by Pydantic for discriminated unions) as `anyOf`
+          and drops its `discriminator`, whose mapping points into `$defs`.
 
         Args:
             schema (Dict[str, Any]): The JSON schema dictionary to process.
@@ -532,6 +534,15 @@ class StructureHandler:
         """
         # Expand all $refs (resolves and removes them)
         schema = StructureHandler.expand_local_refs(schema, schema)
+
+        # Strict mode supports `anyOf` but not `oneOf`. Pydantic emits `oneOf`
+        # plus a `discriminator` for discriminated unions; the variants are
+        # already mutually exclusive through their literal tag, so `anyOf` keeps
+        # the meaning. The discriminator mapping refers to `$defs`, which are
+        # inlined and removed below, so it is dropped too.
+        if isinstance(schema.get("oneOf"), list) and "anyOf" not in schema:
+            schema["anyOf"] = schema.pop("oneOf")
+            schema.pop("discriminator", None)
 
         # Ensure "additionalProperties": false for all objects
         if schema.get("type") == "object":
