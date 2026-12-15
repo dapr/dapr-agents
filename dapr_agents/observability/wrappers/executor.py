@@ -33,7 +33,10 @@ from dapr_agents.agents.executors.observer import ExecutorRunInfo, ExecutorRunOb
 
 from ..constants import (
     AGENT,
+    GEN_AI_AGENT_DESCRIPTION,
+    GEN_AI_AGENT_INVOCATION_ROOT,
     GEN_AI_AGENT_NAME,
+    GEN_AI_CONVERSATION_ID,
     GEN_AI_OPERATION_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_RESPONSE_MODEL,
@@ -59,6 +62,7 @@ from ..constants import (
     safe_json_dumps,
     trace_api,
 )
+from ..utils import is_root_agent_invocation
 
 SESSION_ID = "session.id"
 _EXECUTOR_ERROR = "executor_error"
@@ -118,6 +122,11 @@ class TracingExecutorObserver(ExecutorRunObserver):
         }
         if info.session_id:
             attributes[SESSION_ID] = info.session_id
+            attributes[GEN_AI_CONVERSATION_ID] = info.session_id
+        if info.description:
+            attributes[GEN_AI_AGENT_DESCRIPTION] = info.description
+        if is_root_agent_invocation():
+            attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
         if info.model:
             attributes[GEN_AI_REQUEST_MODEL] = info.model
         self._span = tracer.start_span(
@@ -130,6 +139,7 @@ class TracingExecutorObserver(ExecutorRunObserver):
     def on_event(self, event: AgentEvent) -> None:
         if event.session_id:
             self._span.set_attribute(SESSION_ID, event.session_id)
+            self._span.set_attribute(GEN_AI_CONVERSATION_ID, event.session_id)
         content = event.content if isinstance(event.content, Mapping) else {}
         match event.type:
             case ev.EVENT_TOOL_CALL:

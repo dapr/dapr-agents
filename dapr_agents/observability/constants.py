@@ -58,6 +58,11 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
 # Added in semconv 0.60b0; inlined so we can permit older semconv
 # versions (required to coexist with packages pinning opentelemetry-api < 1.39).
 GEN_AI_TOOL_DEFINITIONS = "gen_ai.tool.definitions"
+GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
+GEN_AI_AGENT_INVOCATION_ROOT = "gen_ai.agent.invocation.root"
+
+# Context key marking "inside an agent invocation span" for nesting detection.
+AGENT_INVOCATION_KEY = "dapr_agents.agent_invocation"
 
 # Not yet in the Python opentelemetry-semantic-conventions package.
 # Renamed from gen_ai.usage.cache_creation.input_tokens in OTel GenAI semconv v0.1.0:
@@ -208,6 +213,9 @@ __all__ = [
     "GEN_AI_OUTPUT_MESSAGES",
     "GEN_AI_SYSTEM_INSTRUCTIONS",
     "GEN_AI_TOOL_DEFINITIONS",
+    "GEN_AI_CONVERSATION_ID",
+    "GEN_AI_AGENT_INVOCATION_ROOT",
+    "AGENT_INVOCATION_KEY",
     "GEN_AI_TOOL_NAME",
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_RESPONSE_ID",

@@ -49,6 +49,7 @@ from typing import Any, Dict, Optional
 
 import dapr.ext.workflow as wf
 
+from dapr_agents.observability.utils import resolve_agent_description
 from dapr_agents.agents.executor_run import (
     ExecutorRunRecorder,
     PausedExecutorRun,
@@ -297,6 +298,7 @@ class DurableExecutorMixin:
                 round=round_,
                 session_id=session_id,
                 model=_executor_model(executor),
+                description=resolve_agent_description(self),
             )
         )
         recorder = ExecutorRunRecorder(

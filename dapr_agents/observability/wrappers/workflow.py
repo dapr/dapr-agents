@@ -24,7 +24,10 @@ from ..constants import (
     OUTPUT_MIME_TYPE,
     OUTPUT_VALUE,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_AGENT_DESCRIPTION,
+    GEN_AI_AGENT_INVOCATION_ROOT,
     GEN_AI_AGENT_NAME,
+    GEN_AI_CONVERSATION_ID,
     GenAiOperationNameValues,
     Status,
     StatusCode,
@@ -34,7 +37,12 @@ from ..constants import (
 )
 from ..context_propagation import extract_otel_context
 from ..context_storage import store_workflow_context
-from ..utils import bind_arguments
+from ..utils import (
+    agent_invocation_scope,
+    bind_arguments,
+    is_root_agent_invocation,
+    resolve_agent_description,
+)
 from openinference.instrumentation import get_attributes_from_context
 
 logger = logging.getLogger(__name__)
@@ -58,6 +66,10 @@ def _extract_agent_metadata(workflow: Any) -> Dict[str, Any]:
     if goal is not None:
         details["agent.goal"] = goal
 
+    description = resolve_agent_description(agent)
+    if description:
+        details["agent.description"] = description
+
     execution = getattr(agent, "execution", None)
     if execution is not None:
         max_iterations = getattr(execution, "max_iterations", None)
@@ -65,6 +77,20 @@ def _extract_agent_metadata(workflow: Any) -> Dict[str, Any]:
             details["agent.execution.max_iterations"] = max_iterations
 
     return details
+
+
+def _add_invocation_attributes(
+    attributes: Dict[str, Any], agent_details: Dict[str, Any]
+) -> None:
+    """Add the GenAI semconv invoke_agent attributes that depend on context."""
+    description = agent_details.get("agent.description")
+    if description:
+        attributes[GEN_AI_AGENT_DESCRIPTION] = description
+    session_id = attributes.get("session.id")
+    if session_id:
+        attributes[GEN_AI_CONVERSATION_ID] = session_id
+    if is_root_agent_invocation():
+        attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
 
 
 def _resolve_payload(arguments: Dict[str, Any], args: Any) -> Optional[Any]:
@@ -121,9 +147,12 @@ class WorkflowRunWrapper:
             agent_details=agent_details,
         )
 
-        with self._tracer.start_as_current_span(
-            span_name, attributes=attributes
-        ) as span:
+        with (
+            self._tracer.start_as_current_span(
+                span_name, attributes=attributes
+            ) as span,
+            agent_invocation_scope(),
+        ):
             bound = wrapped.__get__(instance, type(instance))
             try:
                 instance_id = bound(*args, **kwargs)
@@ -175,6 +204,7 @@ class WorkflowRunWrapper:
             if key in agent_details and agent_details[key] is not None:
                 attributes[key] = agent_details[key]
         attributes.update(get_attributes_from_context())
+        _add_invocation_attributes(attributes, agent_details)
         return attributes
 
     @staticmethod
@@ -230,6 +260,7 @@ class WorkflowMonitorWrapper:
             if key in agent_details and agent_details[key] is not None:
                 attributes[key] = agent_details[key]
         attributes.update(get_attributes_from_context())
+        _add_invocation_attributes(attributes, agent_details)
 
         suppress_token = None
         if context_api:
@@ -239,9 +270,12 @@ class WorkflowMonitorWrapper:
 
         async def _async_call():
             bound = wrapped.__get__(instance, type(instance))
-            with self._tracer.start_as_current_span(
-                span_name, attributes=attributes
-            ) as span:
+            with (
+                self._tracer.start_as_current_span(
+                    span_name, attributes=attributes
+                ) as span,
+                agent_invocation_scope(),
+            ):
                 try:
                     result = await bound(*args, **kwargs)
                     span.set_attribute(
@@ -259,9 +293,12 @@ class WorkflowMonitorWrapper:
             if asyncio.iscoroutinefunction(wrapped):
                 return _async_call()
             bound = wrapped.__get__(instance, type(instance))
-            with self._tracer.start_as_current_span(
-                span_name, attributes=attributes
-            ) as span:
+            with (
+                self._tracer.start_as_current_span(
+                    span_name, attributes=attributes
+                ) as span,
+                agent_invocation_scope(),
+            ):
                 try:
                     result = bound(*args, **kwargs)
                     span.set_attribute(

@@ -37,12 +37,18 @@ Technical Features:
 """
 
 import logging
+from contextlib import contextmanager
 from inspect import signature
 from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 from .constants import (
+    AGENT_INVOCATION_KEY,
+    GEN_AI_OPERATION_NAME,
     AttributeValue,
+    GenAiOperationNameValues,
+    context_api,
     safe_json_dumps,
+    trace_api,
 )
 
 logger = logging.getLogger(__name__)
@@ -344,6 +350,59 @@ def resolve_provider_name(instance: Any) -> str:
 
 
 # ============================================================================
+# Agent invocation helpers (GenAI semconv invoke_agent spans)
+# ============================================================================
+
+
+def is_root_agent_invocation() -> bool:
+    """Whether an ``invoke_agent`` span started now would be the outermost one.
+
+    Per the GenAI semantic conventions, an invocation is nested when it runs
+    within another agent invocation in the same process. That is the case when
+    the current context carries the invocation marker (set by
+    :func:`agent_invocation_scope`) or the current span is itself an
+    ``invoke_agent`` span.
+    """
+    if context_api.get_value(AGENT_INVOCATION_KEY):
+        return False
+    attributes = getattr(trace_api.get_current_span(), "attributes", None)
+    return not (
+        attributes
+        and attributes.get(GEN_AI_OPERATION_NAME)
+        == GenAiOperationNameValues.INVOKE_AGENT
+    )
+
+
+@contextmanager
+def agent_invocation_scope() -> Iterator[None]:
+    """Mark the current context as running inside an agent invocation."""
+    token = context_api.attach(context_api.set_value(AGENT_INVOCATION_KEY, True))
+    try:
+        yield
+    finally:
+        context_api.detach(token)
+
+
+def resolve_agent_description(agent: Any) -> Optional[str]:
+    """Best-effort free-form description of an agent.
+
+    Uses an explicit ``description`` when the agent (or its profile) has one,
+    otherwise the profile's goal, which is the agent's high-level objective.
+    """
+    profile = getattr(agent, "profile", None)
+    for source, attr in (
+        (agent, "description"),
+        (profile, "description"),
+        (profile, "goal"),
+        (agent, "goal"),
+    ):
+        value = getattr(source, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+# ============================================================================
 # Exported Functions
 # ============================================================================
 
@@ -355,4 +414,7 @@ __all__ = [
     "extract_content_from_result",
     "serialize_tools_for_tracing",
     "resolve_provider_name",
+    "is_root_agent_invocation",
+    "agent_invocation_scope",
+    "resolve_agent_description",
 ]

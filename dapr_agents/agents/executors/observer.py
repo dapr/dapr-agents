@@ -41,6 +41,7 @@ class ExecutorRunInfo:
             more for every approval resume).
         session_id: Session the run starts with, if already known.
         model: Model the executor is configured with, if it exposes one.
+        description: Free-form description of the hosting agent, if any.
     """
 
     agent_name: str
@@ -49,6 +50,7 @@ class ExecutorRunInfo:
     round: int = 0
     session_id: Optional[str] = None
     model: Optional[str] = None
+    description: Optional[str] = None
 
 
 class ExecutorRunObserver:
