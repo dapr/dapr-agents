@@ -165,7 +165,7 @@ class TestSuppliedWorkflowClient:
         agent = _make_agent(executor=executor, workflow_client=fake.client)
         agent.tool_executor.register_tool(agent_to_tool("helper", "Helps"))
 
-        agent._bind_executor("parent", 0, SimpleNamespace(stream_context=None))
+        agent._bind_executor("parent", 0, None)
         (helper,) = [t for t in executor.bindings[-1].tools if t.name == "helper"]
         await helper.arun(task="summarize")
 
