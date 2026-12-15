@@ -43,6 +43,14 @@ from dapr_agents.types.tools import ToolExecutionStatus
 
 
 @pytest.fixture(autouse=True)
+def old_path_executor(monkeypatch):
+    """These tests specify the old path; test_durable_executor_history.py the new one."""
+    monkeypatch.setattr(
+        DurableAgent, "_consume_executor", DurableAgent._consume_executor_legacy
+    )
+
+
+@pytest.fixture(autouse=True)
 def patch_dapr_check(monkeypatch):
     """Neutralize Dapr workflow runtime + retry policy for unit tests."""
     mock_runtime = Mock(spec=wf.WorkflowRuntime)
@@ -816,7 +824,10 @@ class TestConsumeExecutor:
 class TestExecutorObserverLifecycle:
     """The observer holds a span and the invocation marker until ``finish``."""
 
-    def test_observer_finished_when_run_setup_fails(self):
+    @pytest.mark.parametrize(
+        "consumer", ["_consume_executor", "_consume_executor_legacy"]
+    )
+    def test_observer_finished_when_run_setup_fails(self, consumer):
         from opentelemetry.sdk.trace import TracerProvider
 
         from dapr_agents.observability.utils import is_root_agent_invocation
@@ -854,7 +865,7 @@ class TestExecutorObserverLifecycle:
             pytest.raises(RuntimeError, match="cannot start"),
         ):
             asyncio.run(
-                agent._consume_executor({"task": "hi", "instance_id": "inst-1"})
+                getattr(agent, consumer)({"task": "hi", "instance_id": "inst-1"})
             )
 
         assert len(observers) == 1
@@ -929,6 +940,7 @@ class TestAgentWorkflowExecutorBranch:
         ctx = DaprWorkflowContext()
         ctx.instance_id = "wf-inst-42"
         ctx.is_replaying = False
+        ctx.is_patched = Mock(return_value=False)  # old path
 
         captured: List[Dict[str, Any]] = []
 
