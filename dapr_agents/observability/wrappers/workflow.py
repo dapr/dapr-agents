@@ -79,28 +79,28 @@ def _extract_agent_metadata(workflow: Any) -> Dict[str, Any]:
     return details
 
 
-def _add_invocation_attributes(
+def _finalize_attributes(
     attributes: Dict[str, Any], agent_details: Dict[str, Any]
-) -> None:
-    """Add the GenAI semconv invoke_agent attributes that depend on context."""
+) -> Dict[str, Any]:
+    """Add the attributes that depend on the context the span starts in.
+
+    Call this right before the span starts (not when the wrapper is called):
+    for coroutines the span starts when they are awaited, possibly in another
+    context. Covers OpenInference context attributes (session, user, ...),
+    ``gen_ai.conversation.id``, ``gen_ai.agent.description`` and
+    ``gen_ai.agent.invocation.root``. Returns a new dict.
+    """
+    result = dict(attributes)
+    result.update(get_attributes_from_context())
     description = agent_details.get("agent.description")
     if description:
-        attributes[GEN_AI_AGENT_DESCRIPTION] = description
-    session_id = attributes.get("session.id")
+        result[GEN_AI_AGENT_DESCRIPTION] = description
+    session_id = result.get("session.id")
     if session_id:
-        attributes[GEN_AI_CONVERSATION_ID] = session_id
-
-
-def _mark_root(attributes: Dict[str, Any]) -> None:
-    """Set the root flag from the context the span is about to start in.
-
-    Called right before the span starts (not when the wrapper is called), so
-    for coroutines it reflects where the work actually runs.
-    """
+        result[GEN_AI_CONVERSATION_ID] = session_id
     if is_root_agent_invocation():
-        attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
-    else:
-        attributes.pop(GEN_AI_AGENT_INVOCATION_ROOT, None)
+        result[GEN_AI_AGENT_INVOCATION_ROOT] = True
+    return result
 
 
 def _resolve_payload(arguments: Dict[str, Any], args: Any) -> Optional[Any]:
@@ -157,7 +157,7 @@ class WorkflowRunWrapper:
             agent_details=agent_details,
         )
 
-        _mark_root(attributes)
+        attributes = _finalize_attributes(attributes, agent_details)
         with (
             self._tracer.start_as_current_span(
                 span_name, attributes=attributes
@@ -214,8 +214,6 @@ class WorkflowRunWrapper:
         for key in ("agent.role", "agent.goal", "agent.execution.max_iterations"):
             if key in agent_details and agent_details[key] is not None:
                 attributes[key] = agent_details[key]
-        attributes.update(get_attributes_from_context())
-        _add_invocation_attributes(attributes, agent_details)
         return attributes
 
     @staticmethod
@@ -270,8 +268,6 @@ class WorkflowMonitorWrapper:
         for key in ("agent.role", "agent.goal", "agent.execution.max_iterations"):
             if key in agent_details and agent_details[key] is not None:
                 attributes[key] = agent_details[key]
-        attributes.update(get_attributes_from_context())
-        _add_invocation_attributes(attributes, agent_details)
 
         suppress_token = None
         if context_api:
@@ -281,10 +277,10 @@ class WorkflowMonitorWrapper:
 
         async def _async_call():
             bound = wrapped.__get__(instance, type(instance))
-            _mark_root(attributes)
+            span_attributes = _finalize_attributes(attributes, agent_details)
             with (
                 self._tracer.start_as_current_span(
-                    span_name, attributes=attributes
+                    span_name, attributes=span_attributes
                 ) as span,
                 agent_invocation_scope(),
             ):
@@ -305,10 +301,10 @@ class WorkflowMonitorWrapper:
             if asyncio.iscoroutinefunction(wrapped):
                 return _async_call()
             bound = wrapped.__get__(instance, type(instance))
-            _mark_root(attributes)
+            span_attributes = _finalize_attributes(attributes, agent_details)
             with (
                 self._tracer.start_as_current_span(
-                    span_name, attributes=attributes
+                    span_name, attributes=span_attributes
                 ) as span,
                 agent_invocation_scope(),
             ):

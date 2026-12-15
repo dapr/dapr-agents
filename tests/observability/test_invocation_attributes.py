@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 import asyncio
 
 import pytest
+from opentelemetry import context as context_api
 from openinference.instrumentation import using_session
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -63,6 +64,22 @@ def tracer(exporter: InMemorySpanExporter) -> Any:
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     return provider.get_tracer("test")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_invocation_context() -> Any:
+    """Run each test in a clean context.
+
+    ``TracingExecutorObserver`` attaches the invocation marker until
+    ``finish()``. If a test fails before finishing, the marker would otherwise
+    leak into later tests on the same thread and hide the real failure.
+    """
+    token = context_api.attach(context_api.Context())
+    try:
+        assert is_root_agent_invocation() is True
+        yield
+    finally:
+        context_api.detach(token)
 
 
 def _info(**overrides: Any) -> ExecutorRunInfo:
@@ -223,6 +240,62 @@ class TestWorkflowSpans:
         assert span.attributes is not None
         assert span.attributes[DESCRIPTION] == "Answers billing questions"
         assert span.attributes[ROOT] is True
+
+
+class TestAsyncConversationTiming:
+    def _monitor(self, tracer: Any) -> Any:
+        wrapper = WorkflowMonitorWrapper(tracer)
+        runner = _Runner()
+        return lambda: wrapper(
+            _Runner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+
+    def test_session_is_read_when_the_coroutine_runs(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        with using_session("session-a"):
+            coroutine = self._monitor(tracer)()
+
+        async def await_in_b() -> None:
+            with using_session("session-b"):
+                await coroutine
+
+        asyncio.run(await_in_b())
+
+        (span,) = _agent_spans(exporter)
+        assert span.attributes is not None
+        assert span.attributes[CONVERSATION] == "session-b"
+        assert span.attributes["session.id"] == "session-b"
+
+    def test_session_available_only_at_await_time_is_recorded(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        coroutine = self._monitor(tracer)()
+
+        async def await_in_session() -> None:
+            with using_session("late"):
+                await coroutine
+
+        asyncio.run(await_in_session())
+
+        (span,) = _agent_spans(exporter)
+        assert span.attributes is not None
+        assert span.attributes[CONVERSATION] == "late"
+
+    def test_session_at_creation_is_not_kept_when_awaited_outside(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        with using_session("early"):
+            coroutine = self._monitor(tracer)()
+
+        asyncio.run(coroutine)
+
+        (span,) = _agent_spans(exporter)
+        assert span.attributes is not None
+        assert CONVERSATION not in span.attributes
 
 
 class TestHelpers:
