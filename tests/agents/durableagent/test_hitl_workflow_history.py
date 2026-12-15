@@ -483,7 +483,16 @@ class TestHookWorkflowDispatch:
         assert [
             json.loads(i["tool_call"]["function"]["arguments"]) for i in run_tool_inputs
         ] == expected_runs
+        # The history path keeps no id-keyed tool metadata: each reply sits at its
+        # call's position in the next call_llm input, and save_tool_results is
+        # never scheduled.
+        assert not any(
+            c[0][0] == agent._activity_name(agent.save_tool_results)
+            for c in mock_ctx.call_activity.call_args_list
+        )
         results = _tool_replies(agent, mock_ctx)
+        assert len(results) == 2
+        assert [r["tool_call_id"] for r in results] == ["", ""]
         assert "not executed" in results[0]["content"]
         assert results[1]["content"] == other_content
 
