@@ -364,7 +364,8 @@ class DurableExecutorMixin:
         Raises:
             AgentError: If the executor is not configured, yields an
                 ``error`` event, or ends without a terminal event.
-            WorkflowStateConflictError: If a checkpoint or the final state
+            WorkflowStateConflictError: For a run on the old path (the new
+                one keeps no state record), if a checkpoint or the final state
                 save finds the stored entry changed since it was read. The
                 activity is retried under the agent's ``retry_policy``
                 (3 attempts by default); with ``max_attempts=1``, or once the

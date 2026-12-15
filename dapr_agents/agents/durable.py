@@ -390,7 +390,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             runtime: Optional pre-existing workflow runtime to attach to.
             workflow_client: Optional workflow client the agent uses for every
                 workflow call it makes itself: scheduling workflow-backed tool
-                runs, querying run state and raising approval events. When
+                runs, querying run state, reading a run's history to rebuild
+                its conversation and raising approval events. When
                 omitted, the agent builds a default ``DaprWorkflowClient`` as
                 needed. A supplied client is not closed by the agent. Runs
                 started through ``AgentRunner`` use the runner's client
@@ -498,8 +499,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         # submit_approval_response). Created once here, and only when a run can
         # wait for a human approval: HITL hooks are configured or the executor
         # can pause on a tool call. Workflow-backed tools called from
-        # run_executor create it on first use via _get_wf_client. A client
-        # supplied through ``workflow_client`` is used as-is and never replaced.
+        # run_executor, and call_llm when it reads a run's history, create it
+        # on first use via _get_wf_client. A client supplied through
+        # ``workflow_client`` is used as-is and never replaced.
         approvals_possible = bool(hooks and hooks.before_tool_call) or bool(
             executor is not None and executor.supports_tool_approval
         )
