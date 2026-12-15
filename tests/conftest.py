@@ -47,6 +47,10 @@ except ImportError:
     _real_mcp_schema_module = None
     _HAVE_REAL_MCP = False
 
+# The real workflow client, captured before the blanket dapr mock below hides
+# it, so tests can autospec fakes against its method signatures.
+from dapr.ext.workflow import DaprWorkflowClient as RealDaprWorkflowClient  # noqa: E402
+
 
 # Create mock modules for Dapr
 mock_dapr = MagicMock()

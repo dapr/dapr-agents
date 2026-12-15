@@ -104,7 +104,7 @@ class NVIDIAEmbeddingClient(NVIDIAClientBase):
             "model": model,
             "input": input,
             "encoding_format": encoding_format or self.encoding_format,
-            "extra_body": extra_body or {},
+            "extra_body": dict(extra_body) if extra_body is not None else {},
         }
 
         # Add optional parameters, falling back to the instance defaults
