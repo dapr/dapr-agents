@@ -18,10 +18,16 @@ the old copy goes and this module takes its name.
 """
 
 import asyncio
+import os
+from datetime import timedelta
 from typing import Any, AsyncIterator, Dict, List, Optional
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+
 import pytest
+import dapr.ext.workflow as wf
+
 from dapr_agents.agents.configs import (
+    AgentExecutionConfig,
     AgentPubSubConfig,
     AgentRegistryConfig,
     AgentStateConfig,
@@ -31,29 +37,150 @@ from tests.agents.durableagent.test_durable_agent import _activity_method_name
 from dapr_agents.agents.executors import (
     AgentEvent,
     AgentExecutorBase,
+    EchoAgentExecutor,
 )
 from dapr_agents.llm import OpenAIChatClient
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
 from dapr_agents.types import AgentError
-from tests.agents.durableagent.test_durable_executor import (  # noqa: F401
-    patch_dapr_check,
-    MockDaprClient,
-    setup_env,
-    _make_agent,
-    _ScriptedExecutor,
-)
+
 
 pytestmark = pytest.mark.usefixtures("history_path_only")
 
 
-def _consume(agent: DurableAgent, payload: Dict[str, Any]) -> Any:
-    return asyncio.run(agent._consume_executor(payload))
+@pytest.fixture(autouse=True)
+def patch_dapr_check(monkeypatch):
+    """Neutralize Dapr workflow runtime + retry policy for unit tests."""
+    mock_runtime = Mock(spec=wf.WorkflowRuntime)
+    monkeypatch.setattr(wf, "WorkflowRuntime", lambda: mock_runtime)
+
+    class MockRetryPolicy:
+        def __init__(
+            self,
+            max_number_of_attempts=1,
+            first_retry_interval=timedelta(seconds=1),
+            max_retry_interval=timedelta(seconds=60),
+            backoff_coefficient=2.0,
+            retry_timeout: Optional[timedelta] = None,
+        ):
+            self.max_number_of_attempts = max_number_of_attempts
+            self.first_retry_interval = first_retry_interval
+            self.max_retry_interval = max_retry_interval
+            self.backoff_coefficient = backoff_coefficient
+            self.retry_timeout = retry_timeout
+
+    monkeypatch.setattr(wf, "RetryPolicy", MockRetryPolicy)
+    yield mock_runtime
 
 
-def _completes(content: str = "done") -> List[AgentEvent]:
-    return [
-        AgentEvent(type="complete", content={"role": "assistant", "content": content})
-    ]
+class MockDaprClient:
+    """Minimal DaprClient stand-in that supports context-manager usage."""
+
+    def __init__(self, http_timeout_seconds=10):
+        self.get_state = MagicMock(return_value=Mock(data=None, json=lambda: {}))
+        self.save_state = MagicMock()
+        self.delete_state = MagicMock()
+        self.query_state = MagicMock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def get_metadata(self):
+        response = MagicMock()
+        response.registered_components = []
+        response.application_id = "test-app-id"
+        return response
+
+
+@pytest.fixture(autouse=True)
+def setup_env(monkeypatch):
+    """Mock DaprClient import sites so construction works offline."""
+    os.environ["OPENAI_API_KEY"] = "test-api-key"
+    mock_client = MockDaprClient()
+    mock_client.get_state.return_value = Mock(data=None)
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda *a, **kw: mock_client)
+    monkeypatch.setattr(
+        "dapr_agents.agents.base.DaprClient", lambda *a, **kw: mock_client
+    )
+    monkeypatch.setattr(
+        "dapr_agents.utils.dapr_client_factory.DaprClient",
+        lambda *a, **kw: mock_client,
+    )
+    yield
+    os.environ.pop("OPENAI_API_KEY", None)
+
+
+def _make_agent(executor: AgentExecutorBase) -> DurableAgent:
+    return DurableAgent(
+        name="ExecAgent",
+        role="Test Executor Agent",
+        goal="Exercise the executor branch",
+        executor=executor,
+        pubsub=AgentPubSubConfig(
+            pubsub_name="testpubsub",
+            agent_topic="ExecAgent",
+        ),
+        state=AgentStateConfig(store=StateStoreService(store_name="teststatestore")),
+        registry=AgentRegistryConfig(
+            store=StateStoreService(store_name="testregistry")
+        ),
+        execution=AgentExecutionConfig(max_iterations=1),
+    )
+
+
+class _ScriptedExecutor(AgentExecutorBase):
+    """Yields a pre-recorded script of events; captures ``run`` invocations."""
+
+    def __init__(self, script: List[AgentEvent]) -> None:
+        self._script = script
+        self.calls: List[Dict[str, Any]] = []
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        session_id: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[AgentEvent]:
+        self.calls.append(
+            {"prompt": prompt, "session_id": session_id, "context": context}
+        )
+        for event in self._script:
+            yield event
+
+    async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        return None
+
+
+class TestDurableAgentConstruction:
+    """Covers how the executor kwarg is wired through AgentBase."""
+
+    def test_construct_with_executor_only(self):
+        executor = EchoAgentExecutor()
+        agent = _make_agent(executor)
+        assert agent.executor is executor
+        assert agent.llm is None
+
+    def test_cannot_pass_both_llm_and_executor(self):
+        mock_llm = Mock(spec=OpenAIChatClient)
+        mock_llm.prompt_template = None
+        executor = EchoAgentExecutor()
+        with pytest.raises(ValueError, match="either `llm` or `executor`"):
+            DurableAgent(
+                name="Bad",
+                role="Bad",
+                goal="Bad",
+                llm=mock_llm,
+                executor=executor,
+                pubsub=AgentPubSubConfig(pubsub_name="p", agent_topic="Bad"),
+                state=AgentStateConfig(store=StateStoreService(store_name="s")),
+                registry=AgentRegistryConfig(store=StateStoreService(store_name="r")),
+            )
 
 
 class TestConsumeExecutor:
@@ -308,3 +435,13 @@ class TestAgentWorkflowExecutorBranch:
         assert payload["session_id"] == "resume-7"
         assert payload["context"] == {"mcp_servers": ["primary"]}
         assert "time" not in payload
+
+
+def _consume(agent: DurableAgent, payload: Dict[str, Any]) -> Any:
+    return asyncio.run(agent._consume_executor(payload))
+
+
+def _completes(content: str = "done") -> List[AgentEvent]:
+    return [
+        AgentEvent(type="complete", content={"role": "assistant", "content": content})
+    ]

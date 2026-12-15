@@ -18,10 +18,23 @@ the old copy goes and this module takes its name.
 """
 
 import json
+import os
 import uuid
-from unittest.mock import AsyncMock, Mock, patch
+from datetime import timedelta
+from typing import Optional
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
 import pytest
 from dapr.ext.workflow import DaprWorkflowContext
+
+from dapr_agents.agents.configs import (
+    AgentApprovalConfig,
+    AgentExecutionConfig,
+    AgentPubSubConfig,
+    AgentStateConfig,
+    ToolExecutionMode,
+)
+from dapr_agents.agents.durable import DurableAgent
 from dapr_agents.hooks import (
     Deny,
     HookContext,
@@ -33,18 +46,71 @@ from dapr_agents.hooks import (
     ToolHookContext,
 )
 from dapr_agents.llm import OpenAIChatClient
+from dapr_agents.storage.daprstores.stateservice import StateStoreService
 from dapr_agents.tool.base import AgentTool
-from tests.agents.durableagent.test_hitl_workflow import (  # noqa: F401
-    patch_dapr_check,
-    MockDaprClient,
-    setup_env,
-    _make_agent,
-    _tool_call,
-    _activity_name,
-    _activity_input,
-)
+
 
 pytestmark = pytest.mark.usefixtures("history_path_only")
+
+
+@pytest.fixture(autouse=True)
+def patch_dapr_check(monkeypatch):
+    import dapr.ext.workflow as wf
+
+    mock_runtime = Mock(spec=wf.WorkflowRuntime)
+    monkeypatch.setattr(wf, "WorkflowRuntime", lambda: mock_runtime)
+
+    class MockRetryPolicy:
+        def __init__(
+            self,
+            max_number_of_attempts=1,
+            first_retry_interval=timedelta(seconds=1),
+            max_retry_interval=timedelta(seconds=60),
+            backoff_coefficient=2.0,
+            retry_timeout: Optional[timedelta] = None,
+        ):
+            pass
+
+    monkeypatch.setattr(wf, "RetryPolicy", MockRetryPolicy)
+    yield mock_runtime
+
+
+class MockDaprClient:
+    def __init__(self, *args, **kwargs):
+        self.get_state = MagicMock(return_value=Mock(data=None, json=lambda: {}))
+        self.save_state = MagicMock()
+        self.delete_state = MagicMock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def get_metadata(self):
+        resp = MagicMock()
+        resp.registered_components = []
+        resp.application_id = "test-app"
+        return resp
+
+
+# Shared fixtures                                                              #
+
+
+@pytest.fixture(autouse=True)
+def setup_env(monkeypatch):
+    os.environ["OPENAI_API_KEY"] = "test-key"
+    mock_client = MockDaprClient()
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda *a, **kw: mock_client)
+    monkeypatch.setattr(
+        "dapr_agents.storage.daprstores.base.default_dapr_client_factory",
+        lambda: mock_client,
+    )
+    yield
+    os.environ.pop("OPENAI_API_KEY", None)
 
 
 @pytest.fixture
@@ -83,16 +149,232 @@ def _tool_replies(agent, mock_ctx, turn=1):
     return llm_inputs[turn]["new_messages"]
 
 
+def _make_agent(mock_llm, hooks=None, tools=None, with_approval=True):
+    """Build a minimal DurableAgent (no registry, no memory) to keep yield count small."""
+    approval = AgentApprovalConfig(
+        pubsub_name="test-pubsub",
+        topic="test-approvals",
+        default_timeout_seconds=60,
+    )
+    return DurableAgent(
+        name="HookTestAgent",
+        role="Hook Tester",
+        goal="Test hooks",
+        instructions=[],
+        llm=mock_llm,
+        tools=tools or [],
+        pubsub=AgentPubSubConfig(
+            pubsub_name="testpubsub",
+            agent_topic="HookTestAgent",
+        ),
+        state=AgentStateConfig(store=StateStoreService(store_name="teststatestore")),
+        execution=AgentExecutionConfig(
+            max_iterations=3,
+            approval=approval if with_approval else AgentApprovalConfig(),
+            tool_execution_mode=ToolExecutionMode.SEQUENTIAL,
+        ),
+        hooks=hooks,
+    )
+
+
+def _tool_call(name="DeleteOldData", args=None, call_id="call-1"):
+    return {
+        "id": call_id,
+        "function": {
+            "name": name,
+            "arguments": json.dumps(args or {}),
+        },
+    }
+
+
+# Helper: drive agent_workflow, capturing activity calls                       #
+#                                                                              #
+# Minimal agent (no registry, no memory) has these yields:                    #
+#   Y0  call_activity(record_initial_entry)                                   #
+#   Y1  call_activity(call_llm)  – returns assistant_response                 #
+#   [for each tool that runs]:                                                 #
+#   Y?  call_activity(run_tool) (SEQUENTIAL, one at a time)                   #
+#   Y?  call_activity(save_tool_results)                                       #
+#   ...repeat loop if more turns...                                            #
+#   Yn  call_activity(finalize_workflow)                                       #
+#                                                                              #
+# For RequireApproval paths, _request_approval inserts two extra yields       #
+# between call_llm and run_tool / save_tool_results:                          #
+#   Y?  call_activity(publish_approval_request)                               #
+#   Y?  dt.when_any([event_task, timer_task])                                 #
+
+
+def _activity_name(mock_ctx, call_index):
+    """Return the first positional arg (the activity fn) for the Nth call_activity call."""
+    return mock_ctx.call_activity.call_args_list[call_index][0][0]
+
+
+def _activity_input(mock_ctx, call_index):
+    """Return the input kwarg for the Nth call_activity call."""
+    kw = mock_ctx.call_activity.call_args_list[call_index][1]
+    return kw.get("input", {})
+
+
+def _saved_call_metadata(save_input, calls, call_index):
+    """Return the hook metadata save_tool_results received for calls[call_index].
+
+    tool_calls_by_id is still keyed by tool_call_id, so when calls share an id the
+    last labelled call wins and tests must pick that call. PR #833 sends this
+    metadata as a positional list; update this one lookup when rebasing onto it.
+    """
+    return save_input["tool_calls_by_id"][calls[call_index]["id"]]
+
+
+# Section 1: _request_approval sub-generator                                  #
+
+
+class TestRequestApprovalGenerator:
+    """
+    Drive _request_approval as a standalone generator so we can test the
+    approve/deny/timeout branches without running the full workflow loop.
+    """
+
+    @pytest.fixture
+    def agent(self, mock_llm):
+        return _make_agent(mock_llm, with_approval=True)
+
+    def _run_approval(self, agent, mock_ctx, tool_call, decision, *, winner):
+        """
+        Drive _request_approval to completion.
+
+        `winner` is either `event_task` (human responded) or `timer_task` (timeout).
+        Returns the generator's return value (True / False).
+        """
+        event_task = Mock()
+        timer_task = Mock()
+        mock_ctx.wait_for_external_event.return_value = event_task
+        mock_ctx.create_timer.return_value = timer_task
+
+        if winner == "event":
+            event_task.get_result.return_value = {
+                "approval_request_id": "any",
+                "approved": True,
+            }
+            winning_task = event_task
+        else:
+            winning_task = timer_task
+
+        gen = agent._request_approval(
+            mock_ctx, mock_ctx.instance_id, tool_call, decision
+        )
+
+        with patch("dapr.ext.workflow.when_any") as mock_when_any:
+            when_any_future = Mock()
+            mock_when_any.return_value = when_any_future
+
+            next(gen)  # yields call_activity(publish_approval_request)
+            gen.send(None)  # yields dt.when_any(...)
+
+            try:
+                gen.send(winning_task)
+            except StopIteration as exc:
+                return exc.value
+
+        raise AssertionError("generator did not stop")
+
+    def test_event_wins_returns_true(self, agent, mock_ctx):
+        result = self._run_approval(
+            agent,
+            mock_ctx,
+            _tool_call(),
+            RequireApproval(timeout_seconds=30),
+            winner="event",
+        )
+        assert result is True
+
+    def test_timer_wins_returns_false(self, agent, mock_ctx):
+        result = self._run_approval(
+            agent,
+            mock_ctx,
+            _tool_call(),
+            RequireApproval(timeout_seconds=10),
+            winner="timer",
+        )
+        assert result is False
+
+    def test_decision_timeout_takes_priority_over_default(self, agent, mock_ctx):
+        """decision.timeout_seconds overrides the agent-level default."""
+        tool_call = _tool_call()
+        decision = RequireApproval(timeout_seconds=999)
+        gen = agent._request_approval(
+            mock_ctx, mock_ctx.instance_id, tool_call, decision
+        )
+
+        with patch("dapr.ext.workflow.when_any", return_value=Mock()):
+            next(gen)
+            gen.send(None)
+            try:
+                gen.send(mock_ctx.create_timer.return_value)
+            except StopIteration:
+                pass
+
+        # create_timer should have been called with the decision's timeout, not the default (60)
+        create_timer_call = mock_ctx.create_timer.call_args
+        assert create_timer_call is not None
+        actual_td = create_timer_call[0][0]
+        assert actual_td == timedelta(seconds=999)
+
+    def test_deterministic_request_id(self, agent, mock_ctx):
+        """Same instance_id + tool_call_id always produces the same approval_request_id."""
+        tc = _tool_call(call_id="call-abc")
+        decision = RequireApproval()
+
+        ids = []
+        for _ in range(2):
+            gen = agent._request_approval(mock_ctx, "fixed-instance", tc, decision)
+            with patch("dapr.ext.workflow.when_any", return_value=Mock()):
+                next(gen)
+            # read the input that was passed to publish_approval_request
+            publish_input = mock_ctx.call_activity.call_args[1]["input"]
+            ids.append(publish_input["event"]["approval_request_id"])
+            mock_ctx.call_activity.reset_mock()
+
+        assert ids[0] == ids[1]
+        assert ids[0] == str(uuid.uuid5(uuid.NAMESPACE_DNS, "fixed-instance:call-abc"))
+
+    def test_publish_activity_receives_correct_event_fields(self, agent, mock_ctx):
+        """ApprovalRequiredEvent published to the activity has expected shape."""
+        tc = _tool_call(name="DropTable", args={"table": "users"}, call_id="c-42")
+        decision = RequireApproval(
+            timeout_seconds=120,
+            instructions="please confirm",
+        )
+        gen = agent._request_approval(mock_ctx, mock_ctx.instance_id, tc, decision)
+
+        with patch("dapr.ext.workflow.when_any", return_value=Mock()):
+            next(gen)
+
+        publish_input = mock_ctx.call_activity.call_args[1]["input"]
+        event = publish_input["event"]
+        assert event["step_name"] == "DropTable"
+        assert event["step_kind"] == "tool"
+        assert event["tool_arguments"] == {"table": "users"}
+        assert event["timeout_seconds"] == 120
+        assert event["instructions"] == "please confirm"
+        assert publish_input["pubsub_name"] == "test-pubsub"
+        assert publish_input["topic"] == "test-approvals"
+
+
+# Section 2: hook-dispatch in agent_workflow                                   #
+
+
 class TestHookWorkflowDispatch:
     """
-    Drive agent_workflow through hook-dispatch and verify which tool messages
-    the next call_llm receives. No live Dapr or LLM required.
+    Drive agent_workflow through hook-dispatch and verify what ends up in the
+    save_tool_results input. No live Dapr or LLM required.
 
     Yield sequence for a minimal agent (no registry, no memory):
-      Y0  call_activity(call_llm)              → send {"tool_calls": [...]}
+      Y0  call_activity(record_initial_entry)
+      Y1  call_activity(call_llm)              → send {"tool_calls": [...]}
       [Deny/Skip: hook runs sync, no extra yields]
-      Y1  call_activity(call_llm)              → send final response (no tools)
-      Y2  call_activity(finalize_workflow)     → StopIteration
+      Y2  call_activity(save_tool_results)
+      Y3  call_activity(call_llm)              → send final response (no tools)
+      Y4  call_activity(finalize_workflow)     → StopIteration
 
     NEVER use side_effect=[list] on call_activity. When the list is exhausted,
     Mock raises StopIteration internally. PEP 479 (Python 3.7+) converts any
@@ -423,7 +705,7 @@ class TestHookWorkflowDispatch:
         assert results[0]["tool_call_id"] == tc["id"]
 
     # ------------------------------------------------------------------ #
-    # RequireApproval — timer wins → denial message                        #
+    # RequireApproval - timer wins → denial message                        #
     # ------------------------------------------------------------------ #
 
     def test_require_approval_timer_wins_denial_message(self, mock_llm, mock_ctx):
@@ -476,7 +758,7 @@ class TestHookWorkflowDispatch:
         assert agent._activity_name(agent.run_tool) not in called_fns
 
     # ------------------------------------------------------------------ #
-    # RequireApproval — event wins → tool runs                             #
+    # RequireApproval - event wins → tool runs                             #
     # ------------------------------------------------------------------ #
 
     def test_require_approval_approved_tool_runs(self, mock_llm, mock_ctx):

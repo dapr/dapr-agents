@@ -17,9 +17,20 @@
 the old copy goes and this module takes its name.
 """
 
-from unittest.mock import Mock, patch
+import os
+from datetime import timedelta
+from typing import Optional
+from unittest.mock import MagicMock, Mock, patch
+
 import pytest
 from dapr.ext.workflow import WorkflowActivityContext
+
+from dapr_agents.agents.configs import (
+    AgentExecutionConfig,
+    AgentPubSubConfig,
+    AgentStateConfig,
+)
+from dapr_agents.agents.durable import DurableAgent
 from dapr_agents.hooks import (
     Deny,
     HookContext,
@@ -30,22 +41,84 @@ from dapr_agents.hooks import (
     Skip,
 )
 from dapr_agents.llm import OpenAIChatClient
-from tests.agents.durableagent.test_llm_hooks import (  # noqa: F401
-    patch_dapr_check,
-    _MockDaprClient,
-    setup_env,
-    _mock_llm_response,
-    _make_agent,
-)
+from dapr_agents.storage.daprstores.stateservice import StateStoreService
+from dapr_agents.types import AssistantMessage, LLMChatCandidate, LLMChatResponse
+
 
 pytestmark = pytest.mark.usefixtures("history_path_only")
+
+
+@pytest.fixture(autouse=True)
+def patch_dapr_check(monkeypatch):
+    import dapr.ext.workflow as wf
+
+    mock_runtime = Mock(spec=wf.WorkflowRuntime)
+    monkeypatch.setattr(wf, "WorkflowRuntime", lambda: mock_runtime)
+
+    class MockRetryPolicy:
+        def __init__(
+            self,
+            max_number_of_attempts=1,
+            first_retry_interval=timedelta(seconds=1),
+            max_retry_interval=timedelta(seconds=60),
+            backoff_coefficient=2.0,
+            retry_timeout: Optional[timedelta] = None,
+        ):
+            pass
+
+    monkeypatch.setattr(wf, "RetryPolicy", MockRetryPolicy)
+    yield mock_runtime
+
+
+class _MockDaprClient:
+    def __init__(self, *_, **__):
+        self.get_state = MagicMock(return_value=Mock(data=None, json=lambda: {}))
+        self.save_state = MagicMock()
+        self.delete_state = MagicMock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def __call__(self, *_, **__):
+        return self
+
+    def get_metadata(self):
+        resp = MagicMock()
+        resp.registered_components = []
+        resp.application_id = "test-app"
+        return resp
+
+
+@pytest.fixture(autouse=True)
+def setup_env(monkeypatch):
+    os.environ["OPENAI_API_KEY"] = "test-key"
+    client = _MockDaprClient()
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda *a, **kw: client)
+    monkeypatch.setattr(
+        "dapr_agents.utils.dapr_client_factory.DaprClient",
+        lambda *a, **kw: client,
+    )
+    yield
+    os.environ.pop("OPENAI_API_KEY", None)
+
+
+def _mock_llm_response(content: str = "ok"):
+    """Build a fake llm.generate(...) return value that behaves like a chat response."""
+    fake_assistant = Mock()
+    fake_assistant.model_dump.return_value = {"role": "assistant", "content": content}
+    fake_response = Mock()
+    fake_response.get_message.return_value = fake_assistant
+    return fake_response
 
 
 @pytest.fixture
 def mock_llm():
     # spec=OpenAIChatClient gives the Mock the right interface for isinstance
     # checks. We don't override __class__.__name__ globally (which would leak
-    # across tests) — the agent doesn't depend on the LLM client's class name.
+    # across tests) - the agent doesn't depend on the LLM client's class name.
     m = Mock(spec=OpenAIChatClient)
     m.generate = Mock(return_value=_mock_llm_response("from-llm"))
     m.prompt_template = None
@@ -58,6 +131,24 @@ def mock_llm():
 @pytest.fixture
 def mock_activity_ctx():
     return Mock(spec=WorkflowActivityContext)
+
+
+def _make_agent(mock_llm, hooks=None):
+    return DurableAgent(
+        name="LLMHookTestAgent",
+        role="LLM Hook Tester",
+        goal="Test hook dispatch",
+        instructions=[],
+        llm=mock_llm,
+        tools=[],
+        pubsub=AgentPubSubConfig(
+            pubsub_name="testpubsub",
+            agent_topic="LLMHookTestAgent",
+        ),
+        state=AgentStateConfig(store=StateStoreService(store_name="teststatestore")),
+        execution=AgentExecutionConfig(max_iterations=1),
+        hooks=hooks,
+    )
 
 
 def _patch_activity_deps(agent):
@@ -110,19 +201,6 @@ def _run_call_llm(agent, mock_ctx, payload=None):
 
 
 class TestBeforeLLMCallHook:
-    def test_result_is_named_and_gets_a_fresh_id(self, mock_llm, mock_activity_ctx):
-        agent = _make_agent(mock_llm)
-        first = dict(_run_call_llm(agent, mock_activity_ctx))
-        next_turn = {
-            "instance_id": "wf-test",
-            "new_messages": [{"role": "user", "content": "and then?"}],
-            "history_len": 2,
-            "last_id": first["id"],
-        }
-        second = _run_call_llm(agent, mock_activity_ctx, next_turn)
-        assert first["name"] == second["name"] == "LLMHookTestAgent"
-        assert first["id"] and second["id"] and first["id"] != second["id"]
-
     def test_no_hooks_calls_llm_normally(self, mock_llm, mock_activity_ctx):
         agent = _make_agent(mock_llm)
         result = _run_call_llm(agent, mock_activity_ctx)
@@ -233,7 +311,7 @@ class TestBeforeLLMCallHook:
         self, mock_llm, mock_activity_ctx
     ):
         """A hook that mutates ctx.payload in-place but returns Proceed must NOT
-        affect the actual LLM call — only Mutate(payload=...) is honored."""
+        affect the actual LLM call - only Mutate(payload=...) is honored."""
 
         def sneaky_hook(ctx):
             # Try to mutate the live payload AND the nested messages list
@@ -245,7 +323,7 @@ class TestBeforeLLMCallHook:
         _run_call_llm(agent, mock_activity_ctx)
 
         kwargs = mock_llm.generate.call_args.kwargs
-        # The mutation must NOT have reached the LLM client — neither the
+        # The mutation must NOT have reached the LLM client - neither the
         # model swap nor the appended message should be visible.
         assert kwargs.get("model") != "rewritten-by-sneaky-hook"
         assert not any(m.get("content") == "injected" for m in kwargs["messages"])
@@ -300,7 +378,7 @@ class TestBeforeLLMCallHook:
         agent = _make_agent(mock_llm, Hooks(before_llm_call=[hook_a, hook_b_unreached]))
         _run_call_llm(agent, mock_activity_ctx)
 
-        # Mutate won — LLM was called with hook_a's payload, not Skip-ed
+        # Mutate won - LLM was called with hook_a's payload, not Skip-ed
         assert mock_llm.generate.call_count == 1
         called_messages = mock_llm.generate.call_args.kwargs["messages"]
         assert called_messages == [{"role": "user", "content": "from A"}]
@@ -320,6 +398,19 @@ class TestBeforeLLMCallHook:
 
         called_messages = mock_llm.generate.call_args.kwargs["messages"]
         assert called_messages == new_messages
+
+    def test_result_is_named_and_gets_a_fresh_id(self, mock_llm, mock_activity_ctx):
+        agent = _make_agent(mock_llm)
+        first = dict(_run_call_llm(agent, mock_activity_ctx))
+        next_turn = {
+            "instance_id": "wf-test",
+            "new_messages": [{"role": "user", "content": "and then?"}],
+            "history_len": 2,
+            "last_id": first["id"],
+        }
+        second = _run_call_llm(agent, mock_activity_ctx, next_turn)
+        assert first["name"] == second["name"] == "LLMHookTestAgent"
+        assert first["id"] and second["id"] and first["id"] != second["id"]
 
 
 class TestAfterLLMCallHook:
@@ -356,7 +447,7 @@ class TestAfterLLMCallHook:
         self, mock_llm, mock_activity_ctx
     ):
         """A hook that mutates the assistant_message dict in-place but returns
-        Proceed must NOT affect what gets persisted — only Mutate is honored."""
+        Proceed must NOT affect what gets persisted - only Mutate is honored."""
 
         def sneaky_hook(_, msg):
             msg["content"] = "secretly rewritten by sneaky hook"
@@ -387,6 +478,53 @@ class TestAfterLLMCallHook:
         result = _run_call_llm(agent, mock_activity_ctx)
 
         assert _message(result) == {"role": "assistant", "content": "from-llm"}
+
+
+class TestAfterLLMCallResponseMetadata:
+    """Regression tests for issue #731: LLMChatResponse.metadata (token usage,
+    etc.) must reach after_llm_call hooks instead of being silently dropped."""
+
+    def test_response_metadata_is_forwarded_to_after_hook(
+        self, mock_llm, mock_activity_ctx
+    ):
+        usage = {"input_tokens": 12, "output_tokens": 34}
+        mock_llm.generate = Mock(
+            return_value=LLMChatResponse(
+                results=[
+                    LLMChatCandidate(
+                        message=AssistantMessage(content="from-llm"),
+                        finish_reason="end_turn",
+                    )
+                ],
+                metadata={"usage": usage},
+            )
+        )
+        captured: list = []
+
+        def hook(ctx, _msg):
+            captured.append(ctx.payload.get("response_metadata"))
+            return None
+
+        agent = _make_agent(mock_llm, Hooks(after_llm_call=[hook]))
+        _run_call_llm(agent, mock_activity_ctx)
+
+        assert captured == [{"usage": usage}]
+
+    def test_no_response_metadata_key_when_llm_returns_plain_mock(
+        self, mock_llm, mock_activity_ctx
+    ):
+        """The default mock_llm fixture returns a bare Mock, not an
+        LLMChatResponse - the payload must not gain the key in that case."""
+        captured: list = []
+
+        def hook(ctx, _msg):
+            captured.append(ctx.payload)
+            return None
+
+        agent = _make_agent(mock_llm, Hooks(after_llm_call=[hook]))
+        _run_call_llm(agent, mock_activity_ctx)
+
+        assert "response_metadata" not in captured[0]
 
 
 class TestBeforeAfterCombined:
@@ -429,7 +567,7 @@ class TestBeforeAfterCombined:
         result = _run_call_llm(agent, mock_activity_ctx)
 
         # LLM was skipped, but the synthesized assistant message still flowed
-        # through the after-hook chain — that's the intended behavior because
+        # through the after-hook chain - that's the intended behavior because
         # the after-path operates on assistant_message regardless of origin.
         assert mock_llm.generate.call_count == 0
         assert after_seen == [{"role": "assistant", "content": "canned"}]

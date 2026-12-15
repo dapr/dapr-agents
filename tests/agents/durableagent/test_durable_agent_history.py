@@ -11,25 +11,39 @@
 # limitations under the License.
 #
 
+# TODO(@Sicoyle): this test file is a bit of a mess, and needs to be refactored when we clean the remaining classes up.
+# Right now we have to do a bunch of patching at the class-level instead of patching at the instance-level.
+# In future, we should do dependency injection instead of patching at the class-level to make it easier to test.
+# This applies to all areas in this file where we have with patch.object()...
 """Tests for the history-derived conversation path.
 
 ``test_durable_agent`` holds the old path's copy; at the contract release
 the old copy goes and this module takes its name.
 """
 
+from datetime import timedelta
 import json
 import os
-from unittest.mock import AsyncMock, Mock
+from typing import Optional
+from unittest.mock import AsyncMock, Mock, patch, MagicMock
+
 import pytest
 from dapr.ext.workflow import DaprWorkflowContext
+
 from dapr_agents.agents.durable import DurableAgent
+from dapr_agents.agents.constants import AGENT_DEFAULT_MAX_ITERATIONS
 from dapr_agents.agents.configs import (
     AgentPubSubConfig,
     AgentStateConfig,
     AgentRegistryConfig,
     AgentMemoryConfig,
     AgentExecutionConfig,
+    BuiltinTool,
     ToolExecutionMode,
+    WorkflowRetryPolicy,
+)
+from dapr_agents.agents.schemas import (
+    AgentWorkflowEntry,
 )
 from dapr_agents.llm import OpenAIChatClient
 from dapr_agents.memory import ConversationDaprStateMemory
@@ -38,21 +52,90 @@ from dapr_agents.tool.base import AgentTool
 from dapr_agents.tool.workflow.agent_tool import agent_to_tool
 from dapr_agents.tool.workflow.tool_context import WorkflowContextInjectedTool
 from dapr_agents.types import AgentError
-from tests.agents.durableagent.test_durable_agent import (  # noqa: F401
-    _activity_method_name,
-    patch_dapr_check,
-    MockDaprClient,
-)
+
 
 pytestmark = pytest.mark.usefixtures("history_path_only")
 
 
-class TestSequentialToolDispatch:
-    """Regression coverage for core sequential tool scheduling.
+def _activity_method_name(activity: object) -> str:
+    """Return the trailing method segment of an activity reference.
 
-    The old path's copy checks the save_tool_results bookkeeping; this path
-    has none, so these check the tool replies the next call_llm carries.
+    Activities are registered with agent-scoped names like
+    ``dapr.agents.<AgentName>.<method>``; tests assert on the method
+    segment so they are insensitive to the scoping prefix. Accepts a
+    scoped string name, a bound method, or a function reference.
     """
+    if hasattr(activity, "__name__"):
+        name = activity.__name__
+    elif hasattr(activity, "__func__"):
+        name = activity.__func__.__name__
+    else:
+        name = str(activity)
+    return name.rsplit(".", 1)[-1] if "." in name else name
+
+
+# We need this otherwise these tests all fail since they require Dapr to be available.
+@pytest.fixture(autouse=True)
+def patch_dapr_check(monkeypatch):
+    """Mock Dapr dependencies to prevent requiring a running Dapr instance."""
+    from unittest.mock import Mock
+    import dapr.ext.workflow as wf
+
+    # Mock WorkflowRuntime to prevent Dapr checks
+    mock_runtime = Mock(spec=wf.WorkflowRuntime)
+    monkeypatch.setattr(wf, "WorkflowRuntime", lambda: mock_runtime)
+
+    class MockRetryPolicy:
+        def __init__(
+            self,
+            max_number_of_attempts=1,
+            first_retry_interval=timedelta(seconds=1),
+            max_retry_interval=timedelta(seconds=60),
+            backoff_coefficient=2.0,
+            retry_timeout: Optional[timedelta] = None,
+        ):
+            self.max_number_of_attempts = max_number_of_attempts
+            self.first_retry_interval = first_retry_interval
+            self.max_retry_interval = max_retry_interval
+            self.backoff_coefficient = backoff_coefficient
+            self.retry_timeout = retry_timeout
+
+    monkeypatch.setattr(wf, "RetryPolicy", MockRetryPolicy)
+
+    # Return the mock runtime for tests that need it
+    yield mock_runtime
+
+
+class MockDaprClient:
+    """Mock DaprClient that supports context manager protocol"""
+
+    def __init__(self, http_timeout_seconds=10):
+        self.get_state = MagicMock(return_value=Mock(data=None, json=lambda: {}))
+        self.save_state = MagicMock()
+        self.delete_state = MagicMock()
+        self.query_state = MagicMock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def get_metadata(self):
+        """Mock get_metadata that returns empty metadata."""
+        from unittest.mock import MagicMock
+
+        response = MagicMock()
+        response.registered_components = []
+        response.application_id = "test-app-id"
+        return response
+
+
+class TestSequentialToolDispatch:
+    """Regression coverage for core sequential tool scheduling."""
 
     @pytest.fixture(autouse=True)
     def setup_env(self, monkeypatch):
@@ -123,16 +206,6 @@ class TestSequentialToolDispatch:
                 "arguments": json.dumps(args or {}),
             },
         }
-
-    @staticmethod
-    def _tool_replies(agent, context):
-        """The tool replies the latest call_llm carries as its new messages."""
-        llm_call = next(
-            activity_call
-            for activity_call in reversed(context.call_activity.call_args_list)
-            if activity_call[0][0] == agent._activity_name(agent.call_llm)
-        )
-        return llm_call[1]["input"]["new_messages"]
 
     def test_regular_tools_wait_for_previous_result(
         self, mock_llm, mock_workflow_context
@@ -352,6 +425,16 @@ class TestSequentialToolDispatch:
         assert [reply["tool_call_id"] for reply in replies] == ["fetch", "process"]
         gen.close()
 
+    @staticmethod
+    def _tool_replies(agent, context):
+        """The tool replies the latest call_llm carries as its new messages."""
+        llm_call = next(
+            activity_call
+            for activity_call in reversed(context.call_activity.call_args_list)
+            if activity_call[0][0] == agent._activity_name(agent.call_llm)
+        )
+        return llm_call[1]["input"]["new_messages"]
+
 
 class TestDurableAgent:
     """Test cases for the DurableAgent class."""
@@ -471,53 +554,569 @@ class TestDurableAgent:
             execution=AgentExecutionConfig(max_iterations=5),
         )
 
-    def test_first_activity_is_call_llm_with_the_task(
-        self, basic_durable_agent, mock_workflow_context
+    def test_durable_agent_initialization(self, mock_llm):
+        """Test durable agent initialization with basic parameters."""
+        agent = DurableAgent(
+            name="TestDurableAgent",
+            role="Test Durable Assistant",
+            goal="Help with testing",
+            instructions=["Be helpful"],
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="TestDurableAgent",
+            ),
+            state=AgentStateConfig(
+                store=StateStoreService(store_name="teststatestore")
+            ),
+            registry=AgentRegistryConfig(
+                store=StateStoreService(store_name="testregistry")
+            ),
+        )
+
+        assert agent.name == "TestDurableAgent"
+        assert agent.prompting_helper.role == "Test Durable Assistant"
+        assert agent.prompting_helper.goal == "Help with testing"
+        assert agent.prompting_helper.instructions == ["Be helpful"]
+        assert agent.execution.max_iterations == AGENT_DEFAULT_MAX_ITERATIONS
+        assert agent.tool_history == []
+        assert agent.pubsub.pubsub_name == "testpubsub"
+        assert agent.pubsub.agent_topic == "TestDurableAgent"
+
+    def test_durable_agent_initialization_with_custom_topic(self, mock_llm):
+        """Test durable agent initialization with custom topic name."""
+        agent = DurableAgent(
+            name="TestDurableAgent",
+            role="Test Durable Assistant",
+            goal="Help with testing",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="custom-topic",
+            ),
+            state=AgentStateConfig(
+                store=StateStoreService(store_name="teststatestore")
+            ),
+            registry=AgentRegistryConfig(
+                store=StateStoreService(store_name="testregistry")
+            ),
+        )
+
+        assert agent.pubsub.agent_topic == "custom-topic"
+
+    def test_durable_agent_initialization_name_from_role(self, mock_llm):
+        """Test durable agent initialization with name derived from role."""
+        agent = DurableAgent(
+            name="Test Durable Assistant",
+            role="Test Durable Assistant",
+            goal="Help with testing",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="Test Durable Assistant",
+            ),
+            state=AgentStateConfig(
+                store=StateStoreService(store_name="teststatestore")
+            ),
+            registry=AgentRegistryConfig(
+                store=StateStoreService(store_name="testregistry")
+            ),
+        )
+
+        assert agent.name == "Test Durable Assistant"
+        assert agent.pubsub.agent_topic == "Test Durable Assistant"
+
+    def test_durable_agent_metadata(self, basic_durable_agent):
+        """Test durable agent metadata creation."""
+        metadata = basic_durable_agent.agent_metadata
+
+        assert metadata is not None
+        assert metadata.name == "TestDurableAgent"
+        assert metadata.agent.role == "Test Durable Assistant"
+        assert metadata.agent.goal == "Help with testing"
+        assert metadata.pubsub.agent_topic == "TestDurableAgent"
+        assert metadata.pubsub.resource_name == "testpubsub"
+        assert metadata.agent.orchestrator is False
+
+    @pytest.mark.asyncio
+    async def test_broadcast_to_team_activity(self, basic_durable_agent):
+        """Test broadcasting message to agents activity."""
+        message = {
+            "type": "broadcast",
+            "content": "Test broadcast message",
+            "sender": "TestDurableAgent",
+        }
+
+        # Mock the activity context
+        mock_ctx = Mock()
+
+        # The basic_durable_agent fixture doesn't have a broadcast_topic configured,
+        # so this should execute without error but skip the actual broadcast
+        basic_durable_agent.broadcast_to_team(mock_ctx, {"message": message})
+        # Test passes if no exception is raised
+
+    def test_run_tool(self, basic_durable_agent, mock_tool):
+        """Test that run_tool executes a tool and returns the result without persisting state."""
+        from datetime import datetime
+
+        instance_id = "test-instance-123"
+        tool_call = {
+            "id": "call_123",
+            "function": {"name": "test_tool", "arguments": '{"arg1": "value1"}'},
+        }
+
+        # Set up state: single entry in _state_model
+        entry = AgentWorkflowEntry(
+            source="test_source",
+            triggering_workflow_instance_id=None,
+            messages=[],
+            tool_history=[],
+        )
+        basic_durable_agent._infra._state_model = entry
+
+        # Mock the tool executor
+        with (
+            patch.object(
+                type(basic_durable_agent.tool_executor),
+                "run_tool",
+                new_callable=AsyncMock,
+            ) as mock_run_tool,
+            patch.object(
+                basic_durable_agent._infra,
+                "get_state",
+                side_effect=lambda wid: basic_durable_agent._infra._state_model,
+            ),
+        ):
+            mock_run_tool.return_value = "tool_result"
+
+            test_time = datetime.fromisoformat(
+                "2024-01-01T00:00:00Z".replace("Z", "+00:00")
+            )
+
+            # Mock the activity context
+            mock_ctx = Mock()
+
+            result = basic_durable_agent.run_tool(
+                mock_ctx,
+                {
+                    "tool_call": tool_call,
+                    "instance_id": instance_id,
+                    "time": test_time.isoformat(),
+                    "order": 1,
+                },
+            )
+
+            # Verify tool was executed and result was returned
+            assert result["tool_call_id"] == "call_123"
+            assert result["name"] == "test_tool"
+            assert result["content"] == "tool_result"
+
+            # Verify that instance state was NOT modified by run_tool
+            entry = basic_durable_agent._state_model
+            assert len(entry.messages) == 0  # No tool message added by run_tool
+            assert len(entry.tool_history) == 0  # No tool history added by run_tool
+
+    def test_run_tool_rejects_workflow_context_tool(self, basic_durable_agent):
+        """AgentWorkflowTool instances can't run as activities - error clearly.
+
+        Regression guard: historically, when an AgentWorkflowTool ended up in
+        the run_tool activity (e.g. due to dispatch-loop state drift), it
+        would fail with the opaque 'Missing workflow context. Pass it as
+        ctx=<DaprWorkflowContext>.' error, which reads like a framework bug
+        rather than a structural misuse. The run_tool guard raises an
+        AgentError naming the tool and the reason, pointing the user at
+        the dispatch loop.
+        """
+        from dapr_agents.tool.workflow.agent_tool import agent_to_tool
+
+        workflow_tool = agent_to_tool("mongodb_agent", "MongoDB sub-agent.")
+        basic_durable_agent.tool_executor.register_tool(workflow_tool)
+
+        tool_call = {
+            "id": "call_123",
+            "function": {"name": "mongodb_agent", "arguments": "{}"},
+        }
+        mock_ctx = Mock()
+
+        with pytest.raises(AgentError) as exc_info:
+            basic_durable_agent.run_tool(
+                mock_ctx,
+                {
+                    "tool_call": tool_call,
+                    "instance_id": "test-instance-123",
+                    "time": "2024-01-01T00:00:00+00:00",
+                    "order": 0,
+                },
+            )
+        msg = str(exc_info.value)
+        assert "mongodb_agent" in msg.lower()
+        assert "DaprWorkflowContext" in msg or "workflow context" in msg.lower()
+
+    def test_run_tool_unwraps_kwargs_for_mcp_tools(
+        self, basic_durable_agent, mock_tool
     ):
-        """The first call_llm carries the task as its only new message."""
-        message = {"task": "Test task", "workflow_instance_id": "parent-instance-123"}
-        mock_workflow_context.instance_id = "test-instance-123"
-
-        workflow_gen = basic_durable_agent.agent_workflow(
-            mock_workflow_context, message
+        """When tool_call arguments are wrapped as {'kwargs': {...}}, run_tool unwraps so executor gets flat kwargs."""
+        instance_id = "test-instance-123"
+        # Simulate LLM returning MCP-style wrapped arguments
+        tool_call = {
+            "id": "call_456",
+            "function": {
+                "name": "test_tool",
+                "arguments": '{"kwargs": {"arg1": "value1"}}',
+            },
+        }
+        entry = AgentWorkflowEntry(
+            source="test_source",
+            triggering_workflow_instance_id=None,
+            messages=[],
+            tool_history=[],
         )
-        next(workflow_gen)  # load_tools (the agent has a registry)
-        workflow_gen.send([])
+        basic_durable_agent._infra._state_model = entry
+        mock_ctx = Mock()
+        with (
+            patch.object(
+                type(basic_durable_agent.tool_executor),
+                "run_tool",
+                new_callable=AsyncMock,
+            ) as mock_run_tool,
+            patch.object(
+                basic_durable_agent._infra,
+                "get_state",
+                side_effect=lambda wid: basic_durable_agent._state_model,
+            ),
+        ):
+            mock_run_tool.return_value = "ok"
+            basic_durable_agent.run_tool(
+                mock_ctx,
+                {
+                    "tool_call": tool_call,
+                    "instance_id": instance_id,
+                    "time": "2024-01-01T00:00:00Z",
+                    "order": 1,
+                },
+            )
+            mock_run_tool.assert_called_once()
+            call_kwargs = mock_run_tool.call_args[1]
+            assert call_kwargs == {"arg1": "value1"}, (
+                "run_tool should unwrap {'kwargs': {...}} so executor receives flat kwargs"
+            )
 
-        activity, kwargs = mock_workflow_context.call_activity.call_args
-        assert _activity_method_name(activity[0]) == "call_llm"
-        assert kwargs["input"]["new_messages"] == [
-            {"role": "user", "content": "Test task"}
-        ]
-        assert kwargs["input"]["history_len"] == 0
-        assert kwargs["input"]["last_id"] is None
+    def test_register_agentic_system(self, basic_durable_agent):
+        """Test registering agentic system with per-agent key + index."""
+        saved = {}
+        metadata = basic_durable_agent.agent_metadata
 
-    def test_finalize_workflow_forgets_cached_conversations(self, basic_durable_agent):
-        """finalize_workflow drops only the finished instance's cached conversation."""
-        agent = basic_durable_agent
-        agent._remember("wf-1", [{"role": "assistant", "content": "a", "id": "x"}])
-        agent._remember("wf-2", [{"role": "assistant", "content": "b", "id": "z"}])
+        def fake_save(*, key, value, **kwargs):
+            saved[key] = value
 
-        agent.finalize_workflow(
-            Mock(), {"instance_id": "wf-1", "final_message": {}, "stream_context": None}
+        def fake_load_with_etag(*, key, default=None, **kwargs):
+            return (saved.get(key, default), "etag-1")
+
+        def fake_load(*, key, default=None, **kwargs):
+            return saved.get(key, default)
+
+        with (
+            patch.object(
+                basic_durable_agent.registry_state, "save", side_effect=fake_save
+            ),
+            patch.object(
+                basic_durable_agent.registry_state,
+                "load_with_etag",
+                side_effect=fake_load_with_etag,
+            ),
+            patch.object(
+                basic_durable_agent.registry_state, "load", side_effect=fake_load
+            ),
+        ):
+            basic_durable_agent.register_agentic_system(metadata=metadata)
+
+        # Verify per-agent key was saved
+        agent_key = f"agents:default:{basic_durable_agent.name}"
+        assert agent_key in saved
+        assert saved[agent_key] is not None
+
+        # Verify index was updated
+        index_key = "agents:default:_index"
+        assert index_key in saved
+        assert basic_durable_agent.name in saved[index_key]["agents"]
+
+    def test_register_agentic_system_idempotent(self, basic_durable_agent):
+        """Test that re-registering the same agent does not duplicate in the index."""
+        saved = {}
+        metadata = basic_durable_agent.agent_metadata
+
+        def fake_save(*, key, value, **kwargs):
+            saved[key] = value
+
+        def fake_load_with_etag(*, key, default=None, **kwargs):
+            return (saved.get(key, default), "etag-1")
+
+        def fake_load(*, key, default=None, **kwargs):
+            return saved.get(key, default)
+
+        with (
+            patch.object(
+                basic_durable_agent.registry_state, "save", side_effect=fake_save
+            ),
+            patch.object(
+                basic_durable_agent.registry_state,
+                "load_with_etag",
+                side_effect=fake_load_with_etag,
+            ),
+            patch.object(
+                basic_durable_agent.registry_state, "load", side_effect=fake_load
+            ),
+        ):
+            basic_durable_agent.register_agentic_system(metadata=metadata)
+            basic_durable_agent.register_agentic_system(metadata=metadata)
+
+        index_key = "agents:default:_index"
+        agents_list = saved[index_key]["agents"]
+        assert agents_list.count(basic_durable_agent.name) == 1
+
+    def test_deregister_agentic_system(self, basic_durable_agent):
+        """Test deregistering removes per-agent key and updates index."""
+        saved = {
+            f"agents:default:{basic_durable_agent.name}": {
+                "name": basic_durable_agent.name
+            },
+            "agents:default:_index": {
+                "agents": [basic_durable_agent.name, "other-agent"]
+            },
+        }
+        deleted_keys = []
+
+        def fake_save(*, key, value, **kwargs):
+            saved[key] = value
+
+        def fake_load_with_etag(*, key, default=None, **kwargs):
+            return (saved.get(key, default), "etag-1")
+
+        def fake_delete(*, key, **kwargs):
+            deleted_keys.append(key)
+            saved.pop(key, None)
+
+        with (
+            patch.object(
+                basic_durable_agent.registry_state, "save", side_effect=fake_save
+            ),
+            patch.object(
+                basic_durable_agent.registry_state,
+                "load_with_etag",
+                side_effect=fake_load_with_etag,
+            ),
+            patch.object(
+                basic_durable_agent.registry_state, "delete", side_effect=fake_delete
+            ),
+        ):
+            basic_durable_agent.deregister_agentic_system()
+
+        # Per-agent key was deleted
+        agent_key = f"agents:default:{basic_durable_agent.name}"
+        assert agent_key in deleted_keys
+
+        # Index no longer contains this agent but retains the other
+        index_key = "agents:default:_index"
+        assert basic_durable_agent.name not in saved[index_key]["agents"]
+        assert "other-agent" in saved[index_key]["agents"]
+
+    def test_get_agents_metadata_stale_index(self, basic_durable_agent):
+        """Test that get_agents_metadata skips stale index entries (missing per-agent keys)."""
+        stored = {
+            "agents:default:_index": {"agents": ["agent-a", "agent-b", "agent-stale"]},
+        }
+
+        def fake_load(*, key, default=None, **kwargs):
+            return stored.get(key, default)
+
+        def fake_load_many(*, keys, **kwargs):
+            # Only agent-a and agent-b exist; agent-stale is missing
+            # Metadata structure must have "agent" key with nested metadata
+            return {
+                "agents:default:agent-a": {
+                    "name": "agent-a",
+                    "agent": {"name": "agent-a", "orchestrator": False},
+                },
+                "agents:default:agent-b": {
+                    "name": "agent-b",
+                    "agent": {"name": "agent-b", "orchestrator": False},
+                },
+            }
+
+        with (
+            patch.object(
+                basic_durable_agent.registry_state, "load", side_effect=fake_load
+            ),
+            patch.object(
+                basic_durable_agent.registry_state,
+                "load_many",
+                side_effect=fake_load_many,
+            ),
+        ):
+            result = basic_durable_agent.get_agents_metadata(exclude_self=False)
+
+        assert "agent-a" in result
+        assert "agent-b" in result
+        assert "agent-stale" not in result
+
+    def test_get_agents_metadata_excludes_self_and_orchestrator(
+        self, basic_durable_agent
+    ):
+        """Test that get_agents_metadata applies exclude_self and exclude_orchestrator filters."""
+        stored = {
+            "agents:default:_index": {
+                "agents": [basic_durable_agent.name, "agent-b", "orch-agent"]
+            },
+        }
+
+        def fake_load(*, key, default=None, **kwargs):
+            return stored.get(key, default)
+
+        def fake_load_many(*, keys, **kwargs):
+            return {
+                f"agents:default:{basic_durable_agent.name}": {
+                    "name": basic_durable_agent.name,
+                    "agent": {"orchestrator": False},
+                },
+                "agents:default:agent-b": {
+                    "name": "agent-b",
+                    "agent": {"orchestrator": False},
+                },
+                "agents:default:orch-agent": {
+                    "name": "orch-agent",
+                    "agent": {"orchestrator": True},
+                },
+            }
+
+        with (
+            patch.object(
+                basic_durable_agent.registry_state, "load", side_effect=fake_load
+            ),
+            patch.object(
+                basic_durable_agent.registry_state,
+                "load_many",
+                side_effect=fake_load_many,
+            ),
+        ):
+            result = basic_durable_agent.get_agents_metadata(
+                exclude_self=True, exclude_orchestrator=True
+            )
+
+        assert basic_durable_agent.name not in result
+        assert "agent-b" in result
+        assert "orch-agent" not in result
+
+    def test_durable_agent_properties(self, basic_durable_agent):
+        """Test durable agent properties."""
+        assert basic_durable_agent.tool_executor is not None
+        assert basic_durable_agent.text_formatter is not None
+        assert basic_durable_agent.state is not None
+
+    def test_durable_agent_state_initialization(self, basic_durable_agent):
+        """Test that the agent state is properly initialized."""
+        assert basic_durable_agent.state is not None
+        # State is the current workflow entry dict (messages, tool_history, etc.)
+        assert (
+            "messages" in basic_durable_agent.state
+            or basic_durable_agent.state is not None
         )
 
-        assert "wf-1" not in agent._conversations
-        assert "wf-2" in agent._conversations
+    def test_durable_agent_retry_policy_initialization(self, mock_llm):
+        """Test that DurableAgent correctly initializes with retry policy parameters."""
+        agent = DurableAgent(
+            name="RetryTestAgent",
+            role="Retry Test Assistant",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="RetryTestAgent",
+            ),
+            retry_policy=WorkflowRetryPolicy(
+                max_attempts=5,
+                initial_backoff_seconds=10,
+                max_backoff_seconds=60,
+                backoff_multiplier=2.0,
+                retry_timeout=300,
+            ),
+        )
 
-    def test_recent_broadcasts(self, basic_durable_agent):
-        """The last three team broadcasts are offered to the LLM as context."""
-        basic_durable_agent.memory = Mock()
-        basic_durable_agent.memory.get_messages.return_value = [
-            {"role": "user", "content": f"b{i}", "createdAt": "t"} for i in range(5)
-        ]
+        assert agent._retry_policy is not None
+        assert agent._retry_policy.max_number_of_attempts == 5
+        assert agent._retry_policy.first_retry_interval.total_seconds() == 10
+        assert agent._retry_policy.max_retry_interval.total_seconds() == 60
+        assert agent._retry_policy.backoff_coefficient == 2.0
+        assert agent._retry_policy.retry_timeout.total_seconds() == 300
 
-        assert basic_durable_agent._recent_broadcasts() == [
-            {"role": "user", "content": "b2"},
-            {"role": "user", "content": "b3"},
-            {"role": "user", "content": "b4"},
-        ]
-        basic_durable_agent.memory.get_messages.assert_called_once_with("broadcast")
+    def test_durable_agent_retry_policy_defaults(self, mock_llm):
+        """Test that DurableAgent uses correct default retry values."""
+        agent = DurableAgent(
+            name="RetryDefaultAgent",
+            role="Retry Default Assistant",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="RetryDefaultAgent",
+            ),
+        )
+
+        assert agent._retry_policy is not None
+        assert agent._retry_policy.max_number_of_attempts == 3
+        assert agent._retry_policy.first_retry_interval.total_seconds() == 5
+        assert agent._retry_policy.max_retry_interval.total_seconds() == 30
+        assert agent._retry_policy.backoff_coefficient == 1.5
+        assert agent._retry_policy.retry_timeout is None
+
+    def test_durable_agent_retry_policy_env_override(self, mock_llm, monkeypatch):
+        """Test that DAPR_API_MAX_RETRIES environment variable overrides max_attempts."""
+        monkeypatch.setenv("DAPR_API_MAX_RETRIES", "10")
+
+        agent = DurableAgent(
+            name="RetryEnvAgent",
+            role="Retry Env Assistant",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="RetryEnvAgent",
+            ),
+            retry_policy=WorkflowRetryPolicy(max_attempts=3),
+        )
+
+        # Should use env var value over max_attempts
+        assert agent._retry_policy.max_number_of_attempts == 10
+
+    def test_durable_agent_retry_policy_invalid_env(self, mock_llm, monkeypatch):
+        """Test that invalid DAPR_API_MAX_RETRIES falls back to max_attempts."""
+        monkeypatch.setenv("DAPR_API_MAX_RETRIES", "invalid")
+
+        agent = DurableAgent(
+            name="RetryInvalidEnvAgent",
+            role="Retry Invalid Env Assistant",
+            llm=mock_llm,
+            pubsub=AgentPubSubConfig(
+                pubsub_name="testpubsub",
+                agent_topic="RetryInvalidEnvAgent",
+            ),
+            retry_policy=WorkflowRetryPolicy(max_attempts=3),
+        )
+
+        # Should fall back to max_attempts since env var is invalid
+        assert agent._retry_policy.max_number_of_attempts == 3
+
+    def test_durable_agent_retry_policy_min_attempts_validation(self, mock_llm):
+        """Test that max_attempts cannot be less than 1."""
+        with pytest.raises(
+            ValueError, match="max_attempts or DAPR_API_MAX_RETRIES must be at least 1."
+        ):
+            DurableAgent(
+                name="RetryZeroAgent",
+                role="Retry Zero Assistant",
+                llm=mock_llm,
+                pubsub=AgentPubSubConfig(
+                    pubsub_name="testpubsub",
+                    agent_topic="RetryZeroAgent",
+                ),
+                retry_policy=WorkflowRetryPolicy(max_attempts=0),
+            )
 
     def test_agent_workflow_applies_retry_policy(
         self, basic_durable_agent, mock_workflow_context
@@ -788,6 +1387,54 @@ class TestDurableAgent:
         assert "finalize_workflow" in activity_names
         assert ("summarize" in activity_names) is expect_summarize, activity_names
 
+    def test_first_activity_is_call_llm_with_the_task(
+        self, basic_durable_agent, mock_workflow_context
+    ):
+        """The first call_llm carries the task as its only new message."""
+        message = {"task": "Test task", "workflow_instance_id": "parent-instance-123"}
+        mock_workflow_context.instance_id = "test-instance-123"
+
+        workflow_gen = basic_durable_agent.agent_workflow(
+            mock_workflow_context, message
+        )
+        next(workflow_gen)  # load_tools (the agent has a registry)
+        workflow_gen.send([])
+
+        activity, kwargs = mock_workflow_context.call_activity.call_args
+        assert _activity_method_name(activity[0]) == "call_llm"
+        assert kwargs["input"]["new_messages"] == [
+            {"role": "user", "content": "Test task"}
+        ]
+        assert kwargs["input"]["history_len"] == 0
+        assert kwargs["input"]["last_id"] is None
+
+    def test_finalize_workflow_forgets_cached_conversations(self, basic_durable_agent):
+        """finalize_workflow drops only the finished instance's cached conversation."""
+        agent = basic_durable_agent
+        agent._remember("wf-1", [{"role": "assistant", "content": "a", "id": "x"}])
+        agent._remember("wf-2", [{"role": "assistant", "content": "b", "id": "z"}])
+
+        agent.finalize_workflow(
+            Mock(), {"instance_id": "wf-1", "final_message": {}, "stream_context": None}
+        )
+
+        assert "wf-1" not in agent._conversations
+        assert "wf-2" in agent._conversations
+
+    def test_recent_broadcasts(self, basic_durable_agent):
+        """The last three team broadcasts are offered to the LLM as context."""
+        basic_durable_agent.memory = Mock()
+        basic_durable_agent.memory.get_messages.return_value = [
+            {"role": "user", "content": f"b{i}", "createdAt": "t"} for i in range(5)
+        ]
+
+        assert basic_durable_agent._recent_broadcasts() == [
+            {"role": "user", "content": "b2"},
+            {"role": "user", "content": "b3"},
+            {"role": "user", "content": "b4"},
+        ]
+        basic_durable_agent.memory.get_messages.assert_called_once_with("broadcast")
+
 
 class TestCallLlmRequestShape:
     """call_llm must omit tools/tool_choice when starting a fresh structured-output
@@ -905,6 +1552,109 @@ class TestCallLlmRequestShape:
             payload={"instance_id": "wf-shape-1", "source": "direct", "history_len": 0},
         )
         return agent.llm.generate.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected"),
+        [
+            ("none", "none"),
+            ("required", "required"),
+            ("provider-specific", "provider-specific"),
+            ("default", None),
+            (None, None),
+        ],
+    )
+    def test_direct_registration_preserves_tool_choice(
+        self, mock_llm, tool_choice, expected
+    ):
+        execution = (
+            AgentExecutionConfig()
+            if tool_choice == "default"
+            else AgentExecutionConfig(tool_choice=tool_choice)
+        )
+        agent = self._make_agent(
+            mock_llm,
+            execution=execution,
+        )
+        agent.tool_executor.register_tool(self._make_tool())
+
+        kwargs = self._call_llm(agent)
+
+        assert kwargs["tools"]
+        if expected is None:
+            assert "tool_choice" not in kwargs
+        else:
+            assert kwargs["tool_choice"] == expected
+
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected"),
+        [
+            ("none", "none"),
+            ("required", "required"),
+            ("default", None),
+            (None, None),
+        ],
+    )
+    def test_builtin_registration_preserves_tool_choice(
+        self, mock_llm, tool_choice, expected
+    ):
+        configured_choice = "auto" if tool_choice == "default" else tool_choice
+        execution = AgentExecutionConfig(
+            tool_choice=configured_choice,
+            streaming=True,
+            builtin_tools=[BuiltinTool.ASK_USER],
+        )
+        agent = self._make_agent(mock_llm, execution=execution)
+
+        kwargs = self._call_llm(agent)
+
+        assert kwargs["tools"]
+        if expected is None:
+            assert "tool_choice" not in kwargs
+        else:
+            assert kwargs["tool_choice"] == expected
+
+    def test_default_agent_choice_does_not_override_prompty_default(self, mock_llm):
+        from dapr_agents.prompt.prompty import Prompty
+
+        prompty = Prompty.load(
+            """---
+name: Tool Choice Default
+model:
+  api: chat
+  configuration:
+    type: openai
+    name: gpt-4o-mini
+  parameters:
+    tool_choice: required
+---
+user:
+hello
+"""
+        )
+        original_generate = mock_llm.generate
+        effective_params = {}
+
+        def generate_with_prompty(**kwargs):
+            effective_params.update(
+                {
+                    **prompty.model.parameters.model_dump(),
+                    **kwargs,
+                }
+            )
+            return original_generate(**kwargs)
+
+        mock_llm.prompty = prompty
+        mock_llm.generate = Mock(side_effect=generate_with_prompty)
+        agent = self._make_agent(
+            mock_llm,
+            execution=AgentExecutionConfig(),
+        )
+        agent.tool_executor.register_tool(self._make_tool())
+
+        kwargs = self._call_llm(agent)
+
+        assert "tool_choice" not in kwargs
+        assert effective_params["tool_choice"] == "required"
 
     def test_no_response_format_passes_tools_normally(self, agent_with_tool):
         messages = [{"role": "user", "content": "hi"}]

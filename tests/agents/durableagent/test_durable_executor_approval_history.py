@@ -18,9 +18,12 @@ the old copy goes and this module takes its name.
 """
 
 import asyncio
-from typing import Any, Dict, List
+import json
+from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, Mock, patch
+
 import pytest
+
 from dapr_agents.agents.executor_run import (
     EXECUTOR_FAILED_KEY,
     EXECUTOR_PAUSED_KEY,
@@ -29,53 +32,94 @@ from dapr_agents.agents.executor_run import (
 )
 from dapr_agents.agents.executors import (
     AgentEvent,
+    DaprSessionStore,
+    EchoAgentExecutor,
+    ExecutorBinding,
     METADATA_RETRYABLE,
     arguments_digest,
 )
+from dapr_agents.agents.executors.observer import ExecutorRunObserver
+from dapr_agents.agents.schemas import AgentWorkflowEntry
 from dapr_agents.hooks import Hooks, RequireApproval
+from dapr_agents.tool import tool
+from dapr_agents.tool.mcp.dapr_workflow_client import mcp_tool_def_to_workflow_tool
+from dapr_agents.tool.workflow.tool_context import WorkflowContextInjectedTool
 from dapr_agents.types import AgentError
+from dapr.ext.workflow import MCPToolDef
 from tests.agents.durableagent.test_durable_executor import (  # noqa: F401
     _make_agent,
     _ScriptedExecutor,
     patch_dapr_check,
     setup_env,
 )
-from tests.agents.durableagent.test_durable_executor_approval import (  # noqa: F401
-    _AliasingApprovalExecutor,
-    SESSION,
-    get_weather,
-    _ApprovalExecutor,
-    _RecordingObserver,
-    _paused,
-    _mcp_tool,
-)
 
 pytestmark = pytest.mark.usefixtures("history_path_only")
 
 
-@pytest.fixture
-def claude(monkeypatch, tmp_path):
-    pytest.importorskip("claude_agent_sdk")
-    import dapr_agents.agents.executors.claude as claude_module
-    from claude_agent_sdk import InMemorySessionStore
+SESSION = "a79daed0-7ae8-4ca5-9385-0d62f44d05d3"
 
-    from tests.executors.claude_fakes import FakeClaudeClient
 
-    FakeClaudeClient.reset()
-    monkeypatch.setattr(claude_module, "ClaudeSDKClient", FakeClaudeClient)
-    store = InMemorySessionStore()
+@tool
+def get_weather(city: str) -> str:
+    """Get weather."""
+    return f"sunny in {city}"
 
-    def make_agent(**config):
-        from dapr_agents.agents.executors import ClaudeAgentExecutorConfig
 
-        executor = claude_module.ClaudeAgentExecutor(
-            ClaudeAgentExecutorConfig(cwd=str(tmp_path), **config)
-        )
-        agent = _make_agent(executor)
-        agent._executor_store = store
-        return agent
+class _ApprovalExecutor(_ScriptedExecutor):
+    """Scripted executor that can pause and records its bindings."""
 
-    return make_agent, FakeClaudeClient, store
+    supports_tool_approval = True
+
+    def __init__(self, script: List[AgentEvent]) -> None:
+        super().__init__(script)
+        self.bindings: List[ExecutorBinding] = []
+
+    def bind(self, binding: ExecutorBinding) -> "_ApprovalExecutor":
+        self.bindings.append(binding)
+        return self
+
+
+class _AliasingApprovalExecutor(_ApprovalExecutor):
+    """Maps a caller's session id to its own session the same way every time."""
+
+    supports_caller_session_alias = True
+
+
+class _RecordingObserver(ExecutorRunObserver):
+    def __init__(self) -> None:
+        self.events: List[AgentEvent] = []
+        self.finished: List[Optional[BaseException]] = []
+
+    def on_event(self, event: AgentEvent) -> None:
+        self.events.append(event)
+
+    def finish(self, error: Optional[BaseException] = None) -> None:
+        self.finished.append(error)
+
+
+def _entry(**kwargs) -> AgentWorkflowEntry:
+    return AgentWorkflowEntry(
+        source="test",
+        triggering_workflow_instance_id=None,
+        messages=[],
+        tool_history=[],
+        **kwargs,
+    )
+
+
+def _paused(tool_call_id="t1", session_id=SESSION, **approval) -> Dict[str, Any]:
+    return PausedExecutorRun(
+        tool_call_id=tool_call_id,
+        name="transfer",
+        arguments={"to": "alice"},
+        session_id=session_id,
+        approval=approval,
+    ).to_activity_result()
+
+
+# ---------------------------------------------------------------------------
+# Workflow body: pause -> _request_approval -> resume
+# ---------------------------------------------------------------------------
 
 
 class _WorkflowDriver:
@@ -303,6 +347,29 @@ class TestApprovalLoop:
         assert resume["session_id"] == "project-42-issue-7"
 
 
+class TestPausedExecutorRun:
+    def test_round_trip_and_tool_call_shape(self):
+        paused = PausedExecutorRun.from_activity_result(_paused(reason="r"))
+        assert paused.approval == {"reason": "r"}
+        call = paused.tool_call()
+        assert call["id"] == "t1"
+        assert json.loads(call["function"]["arguments"]) == {"to": "alice"}
+        assert paused.require_approval() == RequireApproval(reason="r")
+
+    @pytest.mark.parametrize("value", [None, "x", {"role": "assistant"}, {}])
+    def test_plain_results_are_not_paused(self, value):
+        assert PausedExecutorRun.from_activity_result(value) is None
+
+    def test_paused_event_requires_call_id(self):
+        with pytest.raises(AgentError, match="tool_call_id"):
+            PausedExecutorRun.from_event(AgentEvent(type="paused", content={}))
+
+
+# ---------------------------------------------------------------------------
+# Activity: binding, pause bookkeeping, streaming, observer
+# ---------------------------------------------------------------------------
+
+
 def _consume(agent, payload, emitter=None, observer=None):
     patches = [
         patch.object(agent, "_executor_stream_emitter", return_value=emitter),
@@ -316,6 +383,65 @@ def _consume(agent, payload, emitter=None, observer=None):
     finally:
         for p in reversed(patches):
             p.stop()
+
+
+def _mcp_tool() -> WorkflowContextInjectedTool:
+    return mcp_tool_def_to_workflow_tool(
+        MCPToolDef(
+            name="add",
+            description="Add.",
+            input_schema={"type": "object", "properties": {"a": {"type": "integer"}}},
+            server_name="math",
+            call_tool_workflow="dapr.internal.mcp.math.CallTool.add",
+        )
+    )
+
+
+class TestBinding:
+    def test_binding_carries_profile_tools_hooks_and_store(self):
+        executor = _ApprovalExecutor(
+            [AgentEvent(type="complete", content={"role": "assistant", "content": "x"})]
+        )
+        agent = _make_agent(executor)
+        agent.tool_executor.register_tool(get_weather)
+        agent.tool_executor.register_tool(_mcp_tool())
+        hook = lambda ctx: None  # noqa: E731
+        agent._hooks = Hooks(before_tool_call=[hook])
+
+        _consume(agent, {"task": "hi", "instance_id": "i"})
+        _consume(agent, {"task": "again", "instance_id": "i"})
+
+        first, second = executor.bindings
+        assert first.agent_name == "ExecAgent"
+        assert "Test Executor Agent" in first.system_prompt
+        assert "Exercise the executor branch" in first.system_prompt
+        assert first.max_iterations == 1
+        names = [t.name for t in first.tools]
+        assert get_weather.name in names and "add" in names
+        # Workflow-backed (MCP) tools are bridged for use inside the activity.
+        assert not any(isinstance(t, WorkflowContextInjectedTool) for t in first.tools)
+        assert first.before_tool_call == (hook,)
+        assert isinstance(first.session_store, DaprSessionStore)
+        # One store per agent, reused across runs.
+        assert second.session_store is first.session_store
+
+    def test_no_session_store_without_state_store(self):
+        agent = _make_agent(_ApprovalExecutor([]))
+        with patch.object(type(agent), "state_store", new=None):
+            assert agent._executor_session_store() is None
+
+    def test_prompt_render_failure_is_tolerated(self):
+        agent = _make_agent(_ApprovalExecutor([]))
+        with patch.object(
+            agent.prompting_helper,
+            "build_initial_messages",
+            side_effect=RuntimeError("bad template"),
+        ):
+            assert agent._executor_system_prompt() is None
+
+    def test_approval_client_only_for_pausable_executors(self):
+        assert _make_agent(_ApprovalExecutor([]))._wf_client is not None
+        assert _make_agent(EchoAgentExecutor())._wf_client is None
 
 
 class TestConsumePaused:
@@ -441,6 +567,36 @@ class TestStreamingAndObserver:
         with patch.object(agent, "_build_stream_emitter", return_value="e") as build:
             assert agent._executor_stream_emitter("i", 2, stream_ctx) == "e"
         assert build.call_args.kwargs["turn"] == 3
+
+
+# ---------------------------------------------------------------------------
+# ClaudeAgentExecutor inside DurableAgent (fake SDK client)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def claude(monkeypatch, tmp_path):
+    pytest.importorskip("claude_agent_sdk")
+    import dapr_agents.agents.executors.claude as claude_module
+    from claude_agent_sdk import InMemorySessionStore
+
+    from tests.executors.claude_fakes import FakeClaudeClient
+
+    FakeClaudeClient.reset()
+    monkeypatch.setattr(claude_module, "ClaudeSDKClient", FakeClaudeClient)
+    store = InMemorySessionStore()
+
+    def make_agent(**config):
+        from dapr_agents.agents.executors import ClaudeAgentExecutorConfig
+
+        executor = claude_module.ClaudeAgentExecutor(
+            ClaudeAgentExecutorConfig(cwd=str(tmp_path), **config)
+        )
+        agent = _make_agent(executor)
+        agent._executor_store = store
+        return agent
+
+    return make_agent, FakeClaudeClient, store
 
 
 class TestClaudeInDurableAgent:

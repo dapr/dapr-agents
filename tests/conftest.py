@@ -121,10 +121,16 @@ class MockDaprWorkflowContext:
 
 @pytest.fixture
 def history_path_only(monkeypatch):
-    """Fail the test if it reaches a pre-patch (``_legacy``) DurableAgent method."""
+    """Fail the test if it reaches a pre-patch (``_legacy``) DurableAgent method,
+    also through another name (an old-path fixture aliasing it)."""
     from dapr_agents.agents.durable import DurableAgent
 
-    for name in [n for n in dir(DurableAgent) if n.endswith("_legacy")]:
+    for name in [
+        n
+        for n in dir(DurableAgent)
+        if n.endswith("_legacy")
+        or getattr(getattr(DurableAgent, n, None), "__name__", "").endswith("_legacy")
+    ]:
 
         def reached(*_args, _name=name, **_kwargs):
             raise AssertionError(f"{_name} ran in a history-path test")
