@@ -19,7 +19,7 @@ python mcp_echo_server.py streamable-http <port>.
 
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 
 def build_server(port: int = 8000) -> FastMCP:
@@ -29,6 +29,14 @@ def build_server(port: int = 8000) -> FastMCP:
     async def add(a: int, b: int) -> str:
         """Add two integers."""
         return f"sum={a + b}"
+
+    @server.tool()
+    async def request_header(header: str, ctx: Context) -> str:
+        """Return the value of an HTTP header on this request, or <none>."""
+        request = ctx.request_context.request
+        if request is None:  # stdio: no HTTP request
+            return "<none>"
+        return request.headers.get(header, "<none>")
 
     return server
 

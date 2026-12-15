@@ -34,7 +34,7 @@ dependencies = [
     "requests>=2.32.4,<3.0.0",
     "openapi-pydantic>=0.5.0,<0.6.0",
     "rich>=13.9.4,<15.0.0",
-    "openai>=1.75.0,<3.0.0",
+    "openai>=1.75.0,<4.0.0",
     "azure-identity>=1.21.0,<2.0.0",
     "huggingface_hub>=0.33.4,<2.0.0",
     "colorama>=0.4.6,<1.0.0",
@@ -51,10 +51,10 @@ dependencies = [
     "protobuf>=6.33.5,<8.0.0",
     "docker>=7.1.0",
     "toolbox-core>=0.5.3",
-    "opentelemetry-api>=1.35.0,<2.0.0",
-    "opentelemetry-exporter-otlp>=1.35.0,<2.0.0",
-    "opentelemetry-proto>=1.35.0,<2.0.0",
-    "opentelemetry-sdk>=1.35.0,<2.0.0",
+    "opentelemetry-api>=1.35.0,<1.46.0",
+    "opentelemetry-exporter-otlp>=1.35.0,<1.46.0",
+    "opentelemetry-proto>=1.35.0,<1.46.0",
+    "opentelemetry-sdk>=1.35.0,<1.46.0",
     "tiktoken>=0.9.0",
     "cachetools>=6.1.0,<8.0.0",
     "wrapt>=1.14.0,<3.0.0",
@@ -63,10 +63,10 @@ dependencies = [
     "mistralai>=2.9.2",
     "anthropic>=0.98.0,<2.0.0",
     "opentelemetry-instrumentation-grpc>=0.60b1,<1.0.0",
-    "opentelemetry-exporter-zipkin-json>=1.36.0,<2.0.0",
+    "opentelemetry-exporter-zipkin-json>=1.36.0,<1.46.0",
     "opentelemetry-instrumentation-httpx>=0.60b1,<1.0.0",
     "opentelemetry-semantic-conventions>=0.60b1,<1.0.0",
-    "litellm>=1.80,<1.104",
+    "litellm>=1.80,<1.109",
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -130,17 +130,18 @@ vectorstore = {requires-python = ">=3.11,<3.14"}
 
 [tool.uv]
 exclude-newer = "7 days"
+# Use setuptools' compat editable mode (generating static .pth entries) to prevent
+# setuptools from generating a sys.path_hooks namespace finder in dapr-agents-ext-drasi
+# that shadows the root dapr_agents package when imported from outside the repo root (#938).
+# Revisit if the extension moves under an independent top-level namespace or setuptools
+# resolves editable namespace finder precedence.
+config-settings = { editable_mode = "compat" }
 
 [tool.uv.exclude-newer-package]
 # Explicit UTC timestamps — bare dates would otherwise be evaluated in the
 # local timezone, producing different timestamps on developer machines vs. CI.
 dapr = "2026-10-22T00:00:00Z"
 anthropic = "2026-08-23T00:00:00Z"
-# claude-agent-sdk 0.2.159 (the minimum the claude extra needs) is newer than
-# the 7-day cooldown. This fixed date admits nothing released after it; drop
-# the override once 0.2.159 is older than 7 days (after 2026-09-30) so the
-# package falls back under the repo-wide cooldown.
-claude-agent-sdk = "2026-09-24T00:00:00Z"
 # Admit the published router contract only; remove after 2026-10-17T00:40:00Z,
 # when 0.1.0a1 is older than the repository's seven-day cooldown.
 drasi-agent-router-contracts = "2026-10-10T00:40:00Z"

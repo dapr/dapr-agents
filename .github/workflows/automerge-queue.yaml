@@ -41,7 +41,7 @@ env:
 jobs:
   enable-auto-merge:
     if: >-
-      github.repository_owner == 'dapr' &&
+      github.repository == 'dapr/dapr-agents' &&
       (github.event_name != 'pull_request_target' ||
         (github.event.label.name == 'automerge' && github.actor != 'dependabot[bot]'))
     # Runs whose actor is Dependabot get no Actions secrets, so the sweep handles them.

@@ -127,11 +127,15 @@ class ChromaVectorStore(VectorStoreBase):
             ids (Optional[List[str]]): The IDs for each text. If not provided, random UUIDs are generated.
         """
         try:
+            documents_list = list(documents)
             if ids is None:
-                ids = [str(uuid.uuid4()) for _ in documents]
+                ids = [str(uuid.uuid4()) for _ in documents_list]
 
             self.collection.add(
-                documents=documents, embeddings=embeddings, metadatas=metadatas, ids=ids
+                documents=documents_list,
+                embeddings=embeddings,
+                metadatas=metadatas,
+                ids=ids,
             )
             return ids
         except Exception as e:

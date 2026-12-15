@@ -28,6 +28,7 @@ PROVIDERS_WITH_STREAMING = (
     "claude",
     "huggingface",
     "iflytek",
+    "atlascloud",
 )
 
 #: OpenAI-compatible providers that honor ``stream_options={"include_usage": True}``

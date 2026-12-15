@@ -144,3 +144,20 @@ class TestChromaVectorStoreGet:
             {"id": "1", "metadata": {"a": 1}, "document": None},
             {"id": "2", "metadata": {"a": 2}, "document": None},
         ]
+
+    def test_add_materializes_generator_documents_before_generating_ids(self):
+        class StubCollection:
+            def __init__(self):
+                self.add_calls = []
+
+            def add(self, **kwargs):
+                self.add_calls.append(kwargs)
+
+        collection = StubCollection()
+        store = self._make_store(collection)
+        ids = store.add(doc for doc in ("doc-1", "doc-2"))
+
+        assert len(ids) == 2
+        assert len(collection.add_calls) == 1
+        assert collection.add_calls[0]["documents"] == ["doc-1", "doc-2"]
+        assert collection.add_calls[0]["ids"] == ids

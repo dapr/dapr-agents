@@ -271,9 +271,9 @@ uv run mypy --config-file mypy.ini
 uv run ruff format && uv run flake8 dapr_agents tests ext --ignore=E501,F401,W503,E203,E704 && uv run mypy --config-file mypy.ini && uv run pytest tests -m "not integration" && DAPR_AGENTS_REQUIRE_DRASI=1 uv run pytest ext -m "not integration"
 ```
 
-## Pre-Push Hooks
+## Git Hooks
 
-This project uses pre-commit hooks to automatically run quality checks before pushing code to GitHub. These hooks catch issues in ~10 seconds instead of waiting 5-10 minutes for CI.
+This project uses the pre-commit framework to run fast quality checks before committing and unit tests before pushing code to GitHub.
 
 ### Installation
 
@@ -286,36 +286,45 @@ This project uses pre-commit hooks to automatically run quality checks before pu
 
 2. Install the git hooks:
    ```bash
-   pre-commit install --hook-type pre-push
+   pre-commit install --hook-type pre-commit --hook-type pre-push
    ```
 
-3. (Optional) Run manually on all files to verify setup:
+3. (Optional) Run both stages manually on all files to verify setup:
    ```bash
+   pre-commit run --all-files --hook-stage pre-commit
    pre-commit run --all-files --hook-stage pre-push
    ```
 
 ### What Gets Checked
 
-When you run `git push`, the following checks run automatically:
+When you run `git commit`, the following checks run automatically:
 
 1. **File hygiene** - Trailing whitespace, end-of-file fixes
 2. **YAML validation** - Check component config files
 3. **Code formatting** - Ruff auto-formats code
 4. **Linting** - Flake8 checks for code issues
 5. **Type checking** - MyPy validates types
-6. **Unit tests** - Pytest runs ~256 unit tests (excluding integration tests)
+
+When you run `git push`, the following checks run automatically:
+
+1. **Formatting verification** - Ruff checks formatting without changing files
+2. **Core unit tests** - Pytest runs tests in `tests/`, excluding integration tests
+3. **Drasi extension tests** - Pytest runs tests in `ext/` in a separate session, excluding integration tests
 
 These checks mirror the CI/CD pipeline, catching issues before they reach GitHub.
 
 ### Running Hooks Manually
 
 ```bash
+# Run all pre-commit hooks without committing
+pre-commit run --all-files --hook-stage pre-commit
+
 # Run all pre-push hooks without pushing
 pre-commit run --all-files --hook-stage pre-push
 # Or use the Makefile shortcut
 make hooks-run
 
-# Run all hooks PLUS integration tests (comprehensive check, slower)
+# Run pre-push hooks PLUS integration tests (slower)
 make hooks-run-all
 
 # Run individual checks (same commands as before)
@@ -346,14 +355,13 @@ git push --no-verify
 - Fix failing tests before pushing
 
 **"First run is slow"**
-- First-time execution downloads pre-commit repositories (~30s)
-- Subsequent runs are cached and fast (~10s)
+- First-time execution downloads and prepares pre-commit hook environments
+- Subsequent runs reuse cached hook environments, but still run the configured checks
 
 **Performance**
-- Expected runtime: 8-12 seconds (pre-push hooks only)
-- Expected runtime: 2-5 minutes (with `make hooks-run-all` including integration tests)
-- Only checks staged files where possible
-- Integration tests NOT included in pre-push hooks (too slow - use `make hooks-run-all` for comprehensive local check)
+- Runtime depends on the environment and test suite; pre-push hooks run both unit-test suites
+- `make hooks-run-all` also runs integration tests and requires their prerequisites
+- Python formatting, linting, type checking, and tests run across their configured paths rather than only staged files
 
 ## Development Workflow
 
@@ -408,7 +416,7 @@ uv run python scripts/generate_metadata_schema.py --version X.X.X
 ### Internal class structuring/setup
 When to use Pydantic vs dataclasses:
 - Use Pydantic for:
-  - Data crossing trust boundaries or is persisted: API payloads, pub/sub messages, persisted state (workflow state, timeline messages, trigger/broadcast schemas, tool records, etc.).
+  - Data crossing trust boundaries or is persisted: API payloads, pub/sub messages, workflow and activity payloads, persisted state (workflow state, timeline messages, trigger/broadcast schemas, tool records, etc.).
   - Schemas requiring coercion, validation, or versioned migrations.
 - Use dataclasses for:
   - Agent construction knobs you pass in code (ie agent config classes).
@@ -428,21 +436,21 @@ on the old code fail to replay after the upgrade.
 The agents' workflows (`agent_workflow`, `orchestration_workflow`, `on_broadcast`) are
 registered as named versions in `DurableAgent.register_workflows`. Each instance replays on the
 version it started on; new instances run the latest. Instances started before versioning was
-introduced carry no version and run the latest one. Versioning needs Dapr runtime 1.17 or later;
-older runtimes do not record the version, so every instance runs the latest.
+introduced carry no version and run the latest one. Versions and patches need Dapr runtime 1.17
+or later, and `DurableAgent` refuses to start on an older one.
 
 - **Small change: a patch.** Branch on a unique id. New instances take the new path, replaying
-  instances that never saw the patch take the old one:
+  instances that never saw the patch take the old one. `agent_workflow` and
+  `orchestration_workflow` start with one:
 
   ```python
-  if ctx.is_patched("skip-initial-entry"):
-      ...  # new code
-  else:
-      ...  # the code as it was
+  if not ctx.is_patched("history-conversation"):
+      return (yield from self._agent_workflow_legacy(ctx, message))
+  ...  # the new body
   ```
 
-  Never reuse an id, and never remove, rename or reorder a patch while instances that may have
-  evaluated it can still run.
+  Never reuse, rename or reorder a patch id. The `is_patched` line is permanent: once a run has
+  recorded the patch, deleting the check makes Dapr stall that run.
 - **Larger change: a new version.** Add the new body as its own method, without the
   original's decorators. The runner and the pub/sub routes start the workflow by name, so new
   runs get the latest version; a second `@workflow_entry` breaks the runner's entry lookup, and
@@ -455,9 +463,22 @@ older runtimes do not record the version, so every instance runs the latest.
   input, and an activity scheduled by old code that runs after an upgrade receives the old
   input. Change inputs additively (new optional fields), and keep a removed activity registered
   while old instances may still schedule it.
-- **Removing a version or a patch.** Only once `dapr workflow list` shows no instance started
-  before it. During a rolling upgrade, a new instance can stall on a replica that still runs the
-  old code; it continues once the rollout finishes.
+- **Removing old code.** Delete the old branch of a patch once `dapr workflow list` shows no
+  instance started before the patch, and keep the `is_patched` line. Remove a version once no
+  instance runs on it. During a rolling upgrade, a new instance can stall on a replica that still
+  runs the old code; it continues once the rollout finishes.
+
+**The `history-conversation` patch.** Fresh runs rebuild their conversation from their own
+workflow history; runs that started before the patch keep the state-store record. Their code is
+the `_*_legacy` methods in `durable.py` and `durable_executor.py`, the `record_initial_entry` and
+`save_tool_results` activities, `LegacyExecutorRunRecorder` and the state layer
+(`AgentWorkflowEntry`, `StateModelBundle`, the `get_state`/`save_state` family). An activity
+used by both paths routes an old-shaped input to its `_legacy` body on a key only the new input
+carries (`history_len` or `stream_context`). A rebuilt conversation arrives as one gRPC
+message, so raise the workflow gRPC receive limit (`WorkflowGrpcOptions`) when a run's history
+can exceed the 4 MB default. Once no run started before the patch remains,
+delete all of that and the old-path tests (each `*_history.py` test module then replaces the
+module it mirrors), and keep the two `is_patched` lines and every activity name.
 
 See [Workflow versioning](https://docs.dapr.io/developing-applications/building-blocks/workflow/workflow-versioning/)
 in the Dapr docs.

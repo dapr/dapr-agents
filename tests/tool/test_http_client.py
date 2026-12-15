@@ -14,10 +14,11 @@
 """Tests for DaprHTTPClient and related utilities."""
 
 import os
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.http.client import DaprHTTPClient, _parse_bool_env
 
 
@@ -218,6 +219,36 @@ class TestDaprHTTPClient:
             assert _parse_bool_env(value) is True
         for value in ["no", "n", "false", "f", "off", "0"]:
             assert _parse_bool_env(value) is False
+
+    @patch.dict(os.environ, {"DAPR_AGENTS_OTEL_ENABLED": "false"}, clear=False)
+    def test_request_carries_the_tool_call_headers(self):
+        """Inside a tool call its headers are sent, overriding configured ones."""
+        client = DaprHTTPClient(
+            http_endpoint="https://api.example.com",
+            path="items",
+            headers={"Authorization": "Bearer configured", "X-Run": "configured"},
+        )
+        response = Mock(ok=True, status_code=200, text="ok")
+        with patch(
+            "dapr_agents.tool.http.client.requests.post", return_value=response
+        ) as post:
+            with with_tool_call_headers({"x-run": "run-1"}):
+                client.do_http_request(payload={}, verb="POST")
+            client.do_http_request(payload={}, verb="POST")
+
+        inside, outside = post.call_args_list
+        assert inside.kwargs["headers"] == {
+            "Authorization": "Bearer configured",
+            "x-run": "run-1",
+        }
+        assert outside.kwargs["headers"] == {
+            "Authorization": "Bearer configured",
+            "X-Run": "configured",
+        }
+        assert client.headers == {
+            "Authorization": "Bearer configured",
+            "X-Run": "configured",
+        }
 
 
 if __name__ == "__main__":

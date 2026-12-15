@@ -24,7 +24,7 @@ permissions: {}
 
 jobs:
   automerge:
-    if: github.repository_owner == 'dapr'
+    if: github.repository == 'dapr/dapr-agents'
     uses: dapr/.github/.github/workflows/automerge.yaml@main
     with:
       maintainer-teams: maintainers-dapr-agents

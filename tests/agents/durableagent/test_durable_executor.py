@@ -38,8 +38,16 @@ from dapr_agents.agents.executors import (
 from dapr_agents.agents.schemas import AgentWorkflowEntry
 from dapr_agents.llm import OpenAIChatClient
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
-from dapr_agents.types import AgentError
+from dapr_agents.types import AgentError, WorkflowStateConflictError
 from dapr_agents.types.tools import ToolExecutionStatus
+
+
+@pytest.fixture(autouse=True)
+def old_path_executor(monkeypatch):
+    """These tests specify the old path; test_durable_executor_history.py the new one."""
+    monkeypatch.setattr(
+        DurableAgent, "_consume_executor", DurableAgent._consume_executor_legacy
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -298,6 +306,79 @@ class TestConsumeExecutor:
 
         # At least two save_state calls: one on `session`, one terminal.
         assert save_state.call_count >= 2
+
+    def test_session_save_conflict_skips_final_flush(self):
+        """A conflicting checkpoint must not be followed by a blind final save."""
+        executor = _ScriptedExecutor(
+            [
+                AgentEvent(type="session", content={}, session_id="s"),
+                AgentEvent(
+                    type="complete",
+                    content={"role": "assistant", "content": "done"},
+                    session_id="s",
+                ),
+            ]
+        )
+        agent = _make_agent(executor)
+        entry = self._prime_entry(agent)
+
+        with (
+            patch.object(
+                agent,
+                "save_state",
+                side_effect=WorkflowStateConflictError("conflict"),
+            ) as save_state,
+            patch.object(agent._infra, "get_state", side_effect=lambda wid: entry),
+            pytest.raises(WorkflowStateConflictError),
+        ):
+            asyncio.run(
+                agent._consume_executor(
+                    {
+                        "task": "hi",
+                        "instance_id": "inst-1",
+                        "session_id": "s",
+                    }
+                )
+            )
+
+        assert save_state.call_count == 1
+
+    def test_final_flush_conflict_propagates(self):
+        """A conflict on the final flush fails the activity so it is retried."""
+        executor = _ScriptedExecutor(
+            [
+                AgentEvent(type="session", content={}, session_id="s"),
+                AgentEvent(
+                    type="complete",
+                    content={"role": "assistant", "content": "done"},
+                    session_id="s",
+                ),
+            ]
+        )
+        agent = _make_agent(executor)
+        entry = self._prime_entry(agent)
+
+        with (
+            patch.object(
+                agent,
+                "save_state",
+                side_effect=[None, WorkflowStateConflictError("conflict")],
+            ) as save_state,
+            patch.object(agent._infra, "get_state", side_effect=lambda wid: entry),
+            pytest.raises(WorkflowStateConflictError),
+        ):
+            asyncio.run(
+                agent._consume_executor(
+                    {
+                        "task": "hi",
+                        "instance_id": "inst-1",
+                        "session_id": "s",
+                    }
+                )
+            )
+
+        # One checkpoint on `session`, then the final flush that conflicted.
+        assert save_state.call_count == 2
 
     def test_tool_call_and_result_update_history(self):
         executor = _ScriptedExecutor(
@@ -806,6 +887,7 @@ class TestAgentWorkflowExecutorBranch:
         ctx = DaprWorkflowContext()
         ctx.instance_id = "wf-inst-42"
         ctx.is_replaying = False
+        ctx.is_patched = Mock(return_value=False)  # old path
 
         captured: List[Dict[str, Any]] = []
 
