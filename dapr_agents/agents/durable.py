@@ -876,7 +876,12 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                                 elif isinstance(decision, RequireApproval):
                                     # suspend here and wait for human; convert outcome to Deny or Proceed
                                     approved = yield from self._request_approval(
-                                        ctx, ctx.instance_id, tc, decision
+                                        ctx,
+                                        ctx.instance_id,
+                                        tc,
+                                        decision,
+                                        turn=turn,
+                                        call_index=idx,
                                     )
                                     hook_decisions[idx] = (
                                         Proceed()

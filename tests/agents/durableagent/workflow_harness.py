@@ -100,12 +100,27 @@ class ReplayHarness:
                 self.registry, logging.getLogger(__name__)
             )
             result = executor.execute(self.instance_id, self.history, batch)
+            # The sidecar stores the patches a step applied on that step's
+            # workflowStarted event, so replays take the same is_patched branch.
+            new_patches = [
+                p for p in (result.patches or []) if p not in self._recorded_patches()
+            ]
+            if new_patches:
+                batch[0].workflowStarted.version.patches.extend(new_patches)
             self.history.extend(batch)
             batch = []
             for action in result.actions:
                 batch.extend(self._apply(action))
             if batch:
                 batch.insert(0, helpers.new_workflow_started_event(self.now))
+
+    def _recorded_patches(self) -> List[str]:
+        return [
+            p
+            for e in self.history
+            if e.HasField("workflowStarted")
+            for p in e.workflowStarted.version.patches
+        ]
 
     def _apply(self, action: pb.WorkflowAction) -> List[pb.HistoryEvent]:
         if action.HasField("scheduleTask"):
