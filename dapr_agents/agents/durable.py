@@ -165,6 +165,9 @@ from dapr_agents.utils import is_version_supported
 
 logger = get_context_aware_logger(__name__)
 
+# Longest prefix of a caller-supplied approval id that a log line repeats.
+_LOGGED_APPROVAL_ID_MAX_LEN = 64
+
 # Ignored (malformed or mismatched) replies a single approval request tolerates
 # before it is denied. Each one adds history events and re-arms the wait, so
 # without a cap a request with no timeout could grow its history without bound.
@@ -2405,9 +2408,9 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             return None
         if response.approval_request_id != wait_id:
             logger.warning(
-                "Ignoring approval response for request %s while waiting on %s "
+                "Ignoring approval response for request %r while waiting on %s "
                 "(tool='%s', instance=%s)",
-                response.approval_request_id,
+                response.approval_request_id[:_LOGGED_APPROVAL_ID_MAX_LEN],
                 wait_id,
                 fn_name,
                 instance_id,

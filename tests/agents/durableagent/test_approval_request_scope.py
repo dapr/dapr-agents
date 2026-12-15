@@ -283,6 +283,28 @@ def test_mismatched_reply_is_ignored_and_logged(llm, caplog):
     assert h.timers_created == 1
 
 
+def test_mismatched_reply_id_is_escaped_and_truncated_in_logs(llm, caplog):
+    agent = _approval_agent(llm)
+    acts = _Activities([])
+    h = _approval_harness(agent, acts)
+    rid = acts.ids[0]
+    forged = "x\nWARNING forged line" + "y" * 10_000
+    with caplog.at_level(logging.WARNING, logger="dapr_agents.agents.durable"):
+        h.raise_event(_name(rid), _reply(rid, body_id=forged))
+
+    assert not h.done
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Ignoring approval response")
+    ]
+    assert messages
+    for message in messages:
+        assert "\n" not in message
+        assert "y" * 100 not in message
+        assert repr(forged[:64]) in message
+
+
 @pytest.mark.parametrize("body_id", [None, 42, ""])
 def test_approver_token_never_reaches_logs(llm, caplog, body_id):
     agent = _approval_agent(llm)
