@@ -43,12 +43,9 @@ from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 from .constants import (
     AGENT_INVOCATION_KEY,
-    GEN_AI_OPERATION_NAME,
     AttributeValue,
-    GenAiOperationNameValues,
     context_api,
     safe_json_dumps,
-    trace_api,
 )
 
 logger = logging.getLogger(__name__)
@@ -358,19 +355,12 @@ def is_root_agent_invocation() -> bool:
     """Whether an ``invoke_agent`` span started now would be the outermost one.
 
     Per the GenAI semantic conventions, an invocation is nested when it runs
-    within another agent invocation in the same process. That is the case when
-    the current context carries the invocation marker (set by
-    :func:`agent_invocation_scope`) or the current span is itself an
-    ``invoke_agent`` span.
+    within another agent invocation in the same process. Every invocation
+    span's code path runs inside :func:`agent_invocation_scope`, so the context
+    marker is the single source of truth. The current span is deliberately not
+    inspected: API-level, non-recording and remote spans expose no attributes.
     """
-    if context_api.get_value(AGENT_INVOCATION_KEY):
-        return False
-    attributes = getattr(trace_api.get_current_span(), "attributes", None)
-    return not (
-        attributes
-        and attributes.get(GEN_AI_OPERATION_NAME)
-        == GenAiOperationNameValues.INVOKE_AGENT
-    )
+    return not context_api.get_value(AGENT_INVOCATION_KEY)
 
 
 @contextmanager
@@ -381,25 +371,6 @@ def agent_invocation_scope() -> Iterator[None]:
         yield
     finally:
         context_api.detach(token)
-
-
-def resolve_agent_description(agent: Any) -> Optional[str]:
-    """Best-effort free-form description of an agent.
-
-    Uses an explicit ``description`` when the agent (or its profile) has one,
-    otherwise the profile's goal, which is the agent's high-level objective.
-    """
-    profile = getattr(agent, "profile", None)
-    for source, attr in (
-        (agent, "description"),
-        (profile, "description"),
-        (profile, "goal"),
-        (agent, "goal"),
-    ):
-        value = getattr(source, attr, None)
-        if isinstance(value, str) and value:
-            return value
-    return None
 
 
 # ============================================================================
@@ -416,5 +387,4 @@ __all__ = [
     "resolve_provider_name",
     "is_root_agent_invocation",
     "agent_invocation_scope",
-    "resolve_agent_description",
 ]

@@ -37,11 +37,11 @@ from ..constants import (
 )
 from ..context_propagation import extract_otel_context
 from ..context_storage import store_workflow_context
+from dapr_agents.agents.executors.observer import resolve_agent_description
 from ..utils import (
     agent_invocation_scope,
     bind_arguments,
     is_root_agent_invocation,
-    resolve_agent_description,
 )
 from openinference.instrumentation import get_attributes_from_context
 
@@ -89,8 +89,18 @@ def _add_invocation_attributes(
     session_id = attributes.get("session.id")
     if session_id:
         attributes[GEN_AI_CONVERSATION_ID] = session_id
+
+
+def _mark_root(attributes: Dict[str, Any]) -> None:
+    """Set the root flag from the context the span is about to start in.
+
+    Called right before the span starts (not when the wrapper is called), so
+    for coroutines it reflects where the work actually runs.
+    """
     if is_root_agent_invocation():
         attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
+    else:
+        attributes.pop(GEN_AI_AGENT_INVOCATION_ROOT, None)
 
 
 def _resolve_payload(arguments: Dict[str, Any], args: Any) -> Optional[Any]:
@@ -147,6 +157,7 @@ class WorkflowRunWrapper:
             agent_details=agent_details,
         )
 
+        _mark_root(attributes)
         with (
             self._tracer.start_as_current_span(
                 span_name, attributes=attributes
@@ -270,6 +281,7 @@ class WorkflowMonitorWrapper:
 
         async def _async_call():
             bound = wrapped.__get__(instance, type(instance))
+            _mark_root(attributes)
             with (
                 self._tracer.start_as_current_span(
                     span_name, attributes=attributes
@@ -293,6 +305,7 @@ class WorkflowMonitorWrapper:
             if asyncio.iscoroutinefunction(wrapped):
                 return _async_call()
             bound = wrapped.__get__(instance, type(instance))
+            _mark_root(attributes)
             with (
                 self._tracer.start_as_current_span(
                     span_name, attributes=attributes

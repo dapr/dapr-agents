@@ -62,7 +62,7 @@ from ..constants import (
     safe_json_dumps,
     trace_api,
 )
-from ..utils import is_root_agent_invocation
+from ..utils import agent_invocation_scope, is_root_agent_invocation
 
 SESSION_ID = "session.id"
 _EXECUTOR_ERROR = "executor_error"
@@ -132,6 +132,10 @@ class TracingExecutorObserver(ExecutorRunObserver):
         self._span = tracer.start_span(
             f"invoke_agent {info.agent_name}", attributes=attributes
         )
+        # Mark the run as an invocation so agents started from its tools see
+        # themselves as nested; released in finish().
+        self._scope: Optional[Any] = agent_invocation_scope()
+        self._scope.__enter__()
         self._span_context = trace_api.set_span_in_context(self._span)
         self._tool_spans: Dict[str, Any] = {}
         self._error: Optional[str] = None
@@ -199,6 +203,9 @@ class TracingExecutorObserver(ExecutorRunObserver):
         span.end()
 
     def finish(self, error: Optional[BaseException] = None) -> None:
+        scope, self._scope = self._scope, None
+        if scope is not None:
+            scope.__exit__(None, None, None)
         # Calls still open were deferred for approval or cut off by a failure.
         for span in self._tool_spans.values():
             span.set_attribute("tool.completed", False)

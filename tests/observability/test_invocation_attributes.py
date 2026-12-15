@@ -20,6 +20,8 @@ Covers ``gen_ai.conversation.id``, ``gen_ai.agent.description`` and
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
+import asyncio
+
 import pytest
 from openinference.instrumentation import using_session
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -29,13 +31,18 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from dapr_agents.agents.executors import AgentEvent
-from dapr_agents.agents.executors.observer import ExecutorRunInfo
+from dapr_agents.agents.executors.observer import (
+    ExecutorRunInfo,
+    resolve_agent_description,
+)
 from dapr_agents.observability.utils import (
     agent_invocation_scope,
     is_root_agent_invocation,
-    resolve_agent_description,
 )
 from dapr_agents.observability.wrappers.executor import TracingExecutorObserver
+from dapr_agents.observability.wrappers.workflow_task import (
+    WorkflowActivityRegistrationWrapper,
+)
 from dapr_agents.observability.wrappers.workflow import (
     WorkflowMonitorWrapper,
     WorkflowRunWrapper,
@@ -92,6 +99,11 @@ class _Runner:
         return "instance-1"
 
     def run_and_monitor_workflow_sync(self, workflow: Any, payload: Any = None) -> str:
+        return "done"
+
+    async def run_workflow_async(
+        self, workflow: Any, payload: Any = None, detach: bool = False
+    ) -> str:
         return "done"
 
 
@@ -222,13 +234,10 @@ class TestHelpers:
             assert is_root_agent_invocation() is False
         assert is_root_agent_invocation() is True
 
-    def test_current_invoke_agent_span_marks_nested(self, tracer: Any) -> None:
+    def test_current_span_is_not_inspected(self, tracer: Any) -> None:
+        # The marker is authoritative; a bare invoke_agent span is not enough.
         with tracer.start_as_current_span(
             "invoke_agent a", attributes={"gen_ai.operation.name": "invoke_agent"}
-        ):
-            assert is_root_agent_invocation() is False
-        with tracer.start_as_current_span(
-            "execute_tool t", attributes={"gen_ai.operation.name": "execute_tool"}
         ):
             assert is_root_agent_invocation() is True
 
@@ -244,3 +253,106 @@ class TestHelpers:
             == "g"
         )
         assert resolve_agent_description(SimpleNamespace()) is None
+
+
+class TestExecutorScope:
+    def test_observer_marks_its_run_as_an_invocation(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        observer = TracingExecutorObserver(tracer, _info())
+        # An agent started from one of the executor's tools is nested.
+        assert is_root_agent_invocation() is False
+        observer.finish(None)
+        assert is_root_agent_invocation() is True
+
+    def test_scope_released_when_run_fails(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        observer = TracingExecutorObserver(tracer, _info())
+        observer.finish(RuntimeError("boom"))
+        assert is_root_agent_invocation() is True
+
+    def test_agent_started_inside_executor_run_is_not_root(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        observer = TracingExecutorObserver(tracer, _info())
+        _run(WorkflowRunWrapper(tracer), _Runner())
+        observer.finish(None)
+
+        inner, outer = _agent_spans(exporter)
+        assert inner.attributes is not None and outer.attributes is not None
+        assert ROOT not in inner.attributes
+        assert outer.attributes[ROOT] is True
+
+
+class TestActivityScope:
+    def test_executor_inside_task_activity_is_not_root(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        def run_executor(ctx: Any, payload: Any) -> str:
+            TracingExecutorObserver(tracer, _info()).finish(None)
+            return "ok"
+
+        wrapped = WorkflowActivityRegistrationWrapper(tracer)._wrap_activity(
+            run_executor
+        )
+        wrapped(SimpleNamespace(instance_id="wf-1"), {})
+
+        executor_span = next(
+            s for s in _agent_spans(exporter) if s.name == "invoke_agent assistant"
+        )
+        assert executor_span.attributes is not None
+        assert ROOT not in executor_span.attributes
+        assert is_root_agent_invocation() is True  # scope released afterwards
+
+    def test_llm_activity_does_not_mark_an_invocation(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        seen: List[bool] = []
+
+        def call_llm(ctx: Any, payload: Any) -> str:
+            seen.append(is_root_agent_invocation())
+            return "ok"
+
+        wrapped = WorkflowActivityRegistrationWrapper(tracer)._wrap_activity(call_llm)
+        wrapped(SimpleNamespace(instance_id="wf-1"), {})
+        assert seen == [True]
+
+
+class TestAsyncRootTiming:
+    def _monitor(self, tracer: Any) -> Any:
+        wrapper = WorkflowMonitorWrapper(tracer)
+        runner = _Runner()
+        return lambda: wrapper(
+            _Runner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+
+    def test_coroutine_created_outside_but_awaited_inside_is_not_root(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        coroutine = self._monitor(tracer)()
+
+        async def await_inside() -> None:
+            with agent_invocation_scope():
+                await coroutine
+
+        asyncio.run(await_inside())
+
+        (span,) = _agent_spans(exporter)
+        assert span.attributes is not None
+        assert ROOT not in span.attributes
+
+    def test_coroutine_created_inside_but_awaited_outside_is_root(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        with agent_invocation_scope():
+            coroutine = self._monitor(tracer)()
+
+        asyncio.run(coroutine)
+
+        (span,) = _agent_spans(exporter)
+        assert span.attributes is not None
+        assert span.attributes[ROOT] is True

@@ -49,7 +49,6 @@ from typing import Any, Dict, Optional
 
 import dapr.ext.workflow as wf
 
-from dapr_agents.observability.utils import resolve_agent_description
 from dapr_agents.agents.executor_run import (
     ExecutorRunRecorder,
     PausedExecutorRun,
@@ -64,7 +63,11 @@ from dapr_agents.agents.executors import (
     ToolCallDecision,
 )
 from dapr_agents.agents.executors.binding import ExecutorBinding
-from dapr_agents.agents.executors.observer import ExecutorRunInfo, ExecutorRunObserver
+from dapr_agents.agents.executors.observer import (
+    ExecutorRunInfo,
+    ExecutorRunObserver,
+    resolve_agent_description,
+)
 from dapr_agents.tool.workflow.activity_bridge import (
     ActivityToolContext,
     bridge_workflow_tools,
