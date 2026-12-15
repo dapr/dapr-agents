@@ -235,7 +235,7 @@ class TestHelloWorldQuickstart:
         result = run_quickstart_or_examples_script(
             script_path,
             cwd=self.quickstart_dir,
-            env=self.env,
+            env={**self.env, "DAPR_API_MAX_RETRIES": "3"},
             timeout=180,
             use_dapr=True,
             app_id="durable-agent-retry",

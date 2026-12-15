@@ -444,7 +444,7 @@ The first two LLM calls fail. The workflow engine retries the `call_llm` activit
 The current weather in London is 75°F.
 ```
 
-The `user:` message is printed once per attempt, because each retry runs the whole `call_llm` activity again. The conversation is still stored only once.
+The `user:` message is printed once per attempt, because each retry runs the whole `call_llm` activity again.
 
 ## How This Works
 
