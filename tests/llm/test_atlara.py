@@ -74,35 +74,6 @@ def test_atlara_generate(mock_openai_class):
     mock_instance.chat.completions.create.assert_called_once()
 
 
-def test_atlara_from_prompty():
-    """Test initializing AtlaraChatClient from a Prompty template."""
-    prompty_content = """---
-name: Atlara Test
-model:
-  api: chat
-  configuration:
-    type: atlara
-    name: GLM-5.3
-    base_url: https://api.atlara.ai/v1
-    api_key: dummy_key
-  parameters:
-    temperature: 0.5
-    max_tokens: 100
----
-system:
-You are a helpful assistant.
-"""
-    client = AtlaraChatClient.from_prompty(prompty_content)
-
-    assert client.model == "GLM-5.3"
-    assert client.api_key == "dummy_key"
-    assert client.base_url == "https://api.atlara.ai/v1"
-
-    assert client.prompty is not None
-    assert client.prompty.model.parameters.temperature == 0.5
-    assert client.prompty.model.parameters.max_tokens == 100
-
-
 PROMPTY_WITH_MAX_TOKENS = """---
 name: Atlara Test
 model:
@@ -119,6 +90,19 @@ model:
 system:
 You are a helpful assistant.
 """
+
+
+def test_atlara_from_prompty():
+    """Test initializing AtlaraChatClient from a Prompty template."""
+    client = AtlaraChatClient.from_prompty(PROMPTY_WITH_MAX_TOKENS)
+
+    assert client.model == "GLM-5.3"
+    assert client.api_key == "dummy_key"
+    assert client.base_url == "https://api.atlara.ai/v1"
+
+    assert client.prompty is not None
+    assert client.prompty.model.parameters.temperature == 0.5
+    assert client.prompty.model.parameters.max_tokens == 100
 
 
 def _text_completion(content="ok"):
