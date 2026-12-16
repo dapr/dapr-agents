@@ -484,7 +484,7 @@ tools through the Dapr sidecar, plus the multi-server variant — has moved to
 `@message_router` and `PubSubRouteSpec` start a **new** workflow for each message. A `WorkflowEventRouteSpec` does the other half: each message on a topic raises an external event on a workflow that is **already running**, so a workflow can wait for a completion or approval signal that arrives over pub/sub. This example needs no LLM.
 
 ```bash
-dapr run --app-id workflow-event-routes --resources-path resources -- python 10_workflow_event_routes.py
+dapr run --app-id workflow-event-routes --resources-path resources -- python 11_workflow_event_routes.py
 ```
 
 ## Expected Behavior
@@ -506,6 +506,7 @@ Event route delivered the event.
        WorkflowEventRouteSpec,
        WorkflowEventTarget,
    )
+   from dapr_agents.workflow.utils.registration import register_message_routes
 
    route = WorkflowEventRouteSpec(
        pubsub_name="agent-pubsub",

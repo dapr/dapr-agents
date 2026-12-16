@@ -31,8 +31,8 @@ class TestWorkflowEventRoutesQuickstart:
     def setup(self, quickstarts_dir):
         self.quickstart_dir = quickstarts_dir
 
-    def test_10_workflow_event_routes(self, dapr_runtime):  # noqa: ARG002
-        script_path = self.quickstart_dir / "10_workflow_event_routes.py"
+    def test_11_workflow_event_routes(self, dapr_runtime):  # noqa: ARG002
+        script_path = self.quickstart_dir / "11_workflow_event_routes.py"
         result = run_quickstart_or_examples_script(
             script_path,
             cwd=self.quickstart_dir,
