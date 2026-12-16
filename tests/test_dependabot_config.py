@@ -72,6 +72,10 @@ def test_root_uv_groups_minor_and_patch_only() -> None:
     (group,) = groups.values()
     assert group["patterns"] == ["*"]
     assert sorted(group["update-types"]) == ["minor", "patch"]
+    # Dependabot drops ignored updates before grouping, so a patch ignore
+    # would leave the group's "patch" with nothing to collect.
+    for rule in root[0].get("ignore", []):
+        assert "version-update:semver-patch" not in rule.get("update-types", [])
 
 
 def test_pip_entries_are_security_updates_only() -> None:

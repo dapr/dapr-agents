@@ -17,9 +17,9 @@ updates:
       interval: "daily"
     cooldown:
       default-days: 7
+    # Patch bumps are not ignored here, unlike the other ecosystems: the
+    # group below folds them into the same PR as minor bumps.
     ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-patch"]
       # litellm 1.84 through at least 1.103.1 requires openai<3, so an
       # openai 3.x bump downgrades litellm to 1.83.0. Remove this once a
       # litellm release allows openai 3.
