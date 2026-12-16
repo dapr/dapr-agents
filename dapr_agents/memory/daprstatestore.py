@@ -84,7 +84,9 @@ class ConversationDaprStateMemory(MemoryBase):
             workflow_instance_id: Workflow instance id to add message for.
         """
         key = self._memory_key(workflow_instance_id)
-        message = self._convert_to_dict(message)
+        # Copy so we never mutate the caller's dict (_convert_to_dict returns
+        # dict inputs as-is); createdAt is added only to the persisted copy.
+        message = dict(self._convert_to_dict(message))
         message.update(
             {
                 "createdAt": datetime.now(timezone.utc).isoformat(),
