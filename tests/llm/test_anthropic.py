@@ -508,6 +508,57 @@ def test_anthropic_generate_translates_tool_messages(mock_anthropic_class):
 
 
 @patch("dapr_agents.llm.anthropic.client.Anthropic")
+def test_anthropic_generate_coalesces_parallel_tool_messages(mock_anthropic_class):
+    """Consecutive tool messages from parallel tool calls coalesce into one user turn."""
+    sdk = MagicMock()
+    sdk.messages.create.return_value = _fake_anthropic_response("both done")
+    mock_anthropic_class.return_value = sdk
+
+    client = AnthropicChatClient(api_key="fake-key")
+    client.generate(
+        messages=[
+            {"role": "user", "content": "check NYC and LA"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tu_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": '{"city": "NYC"}',
+                        },
+                    },
+                    {
+                        "id": "tu_2",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": '{"city": "LA"}',
+                        },
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tu_1", "content": "70F"},
+            {"role": "tool", "tool_call_id": "tu_2", "content": "80F"},
+        ]
+    )
+
+    msgs = sdk.messages.create.call_args.kwargs["messages"]
+    assert len(msgs) == 3
+    assert msgs[1]["role"] == "assistant"
+    assert [b["id"] for b in msgs[1]["content"]] == ["tu_1", "tu_2"]
+    assert msgs[2] == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "70F"},
+            {"type": "tool_result", "tool_use_id": "tu_2", "content": "80F"},
+        ],
+    }
+
+
+@patch("dapr_agents.llm.anthropic.client.Anthropic")
 def test_anthropic_rejects_assistant_tool_call_with_invalid_json_args(
     mock_anthropic_class,
 ):

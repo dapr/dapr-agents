@@ -13,11 +13,26 @@
 
 """Utility functions for serializing tool execution results."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+import dataclasses
+from datetime import date, datetime, time
+from decimal import Decimal
+from enum import Enum
+from functools import lru_cache
+import inspect
 import json
 import logging
+from pathlib import Path
+import types
 from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+_MAX_SERIALIZATION_DEPTH = 256
 
 
 def _extract_text_from_content_block(item: Any) -> str:
@@ -54,7 +69,7 @@ def _unwrap_mcp_call_tool_result(result: Any) -> Any:
         if isinstance(parsed, str):
             try:
                 decoded = json.loads(parsed)
-                if isinstance(decoded, dict):
+                if isinstance(decoded, (dict, str)):
                     parsed = decoded
                 else:
                     break
@@ -87,16 +102,212 @@ def _unwrap_mcp_call_tool_result(result: Any) -> Any:
     return json.dumps(content)
 
 
+@contextmanager
+def _guard(value: Any, seen: set[int]) -> Iterator[None]:
+    """Guard recursive conversion against reference cycles while allowing DAG reuse."""
+    obj_id = id(value)
+    if obj_id in seen:
+        raise ValueError("Circular reference detected")
+    seen.add(obj_id)
+    try:
+        yield
+    finally:
+        seen.remove(obj_id)
+
+
+def _inspect_supports_mode_kwarg(
+    func: Any, *, skip_first_positional: bool = False
+) -> bool:
+    """Inspect *func*'s signature to determine whether it accepts a ``mode`` kwarg."""
+    try:
+        params = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if (
+        skip_first_positional
+        and params
+        and params[0].kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ):
+        params = params[1:]
+    return any(
+        (
+            param.name == "mode"
+            and param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params
+    )
+
+
+@lru_cache(maxsize=256)
+def _cached_supports_mode_kwarg(func: Any, skip_first_positional: bool) -> bool:
+    """Cache ``mode``-kwarg signature inspection per underlying function object."""
+    return _inspect_supports_mode_kwarg(
+        func, skip_first_positional=skip_first_positional
+    )
+
+
+def _supports_mode_kwarg(func: Any) -> bool:
+    """Return True when *func* accepts a ``mode`` keyword argument."""
+    if isinstance(func, types.MethodType):
+        raw_func = func.__func__
+        if raw_func is BaseModel.model_dump:
+            return True
+        try:
+            return _cached_supports_mode_kwarg(raw_func, True)
+        except TypeError:
+            return _inspect_supports_mode_kwarg(func)
+    if isinstance(func, types.FunctionType):
+        return _cached_supports_mode_kwarg(func, False)
+    return _inspect_supports_mode_kwarg(func)
+
+
+def _dump_pydantic_v2(value: Any) -> Any:
+    """Dump a Pydantic v2 model in JSON mode, falling back when ``mode`` is unsupported."""
+    model_dump = value.model_dump
+    if _supports_mode_kwarg(model_dump):
+        return model_dump(mode="json")
+    return model_dump()
+
+
+def _to_jsonable_key(key: Any) -> Any:
+    """Normalize JSON-compatible dict keys to their final JSON string form."""
+    if isinstance(key, Enum):
+        return _to_jsonable_key(key.value)
+    if isinstance(key, str):
+        return key
+    if key is None:
+        return "null"
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if isinstance(key, int):
+        return str(key)
+    if isinstance(key, float):
+        return json.dumps(key)
+    if isinstance(key, (datetime, date, time)):
+        return key.isoformat()
+    if isinstance(key, (UUID, Path, Decimal)):
+        return str(key)
+    return key
+
+
+def _to_jsonable(
+    value: Any,
+    _seen: set[int],
+    *,
+    _depth: int = 0,
+    _allow_dunder_dict: bool = True,
+) -> Any:
+    """Recursively convert tool results into JSON-serializable structures."""
+    if _depth > _MAX_SERIALIZATION_DEPTH:
+        raise ValueError("Maximum serialization depth exceeded")
+    if isinstance(value, Enum):
+        return _to_jsonable(
+            value.value,
+            _seen,
+            _depth=_depth + 1,
+            _allow_dunder_dict=False,
+        )
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, (UUID, Path, Decimal)):
+        return str(value)
+
+    if isinstance(value, (list, tuple)):
+        # Preserve legacy __dict__ fallback for direct elements of a top-level list
+        # without expanding arbitrary nested objects deeper in containers.
+        item_allow_dunder_dict = _depth == 0 and isinstance(value, list)
+        with _guard(value, _seen):
+            return [
+                _to_jsonable(
+                    item,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=item_allow_dunder_dict,
+                )
+                for item in value
+            ]
+
+    if isinstance(value, dict):
+        with _guard(value, _seen):
+            normalized: dict[Any, Any] = {}
+            for k, v in value.items():
+                nk = _to_jsonable_key(k)
+                if nk in normalized:
+                    raise ValueError("Duplicate key after JSON key normalization")
+                normalized[nk] = _to_jsonable(
+                    v,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
+            return normalized
+
+    if not isinstance(value, (type, types.ModuleType)):
+        if hasattr(value, "model_dump") and callable(value.model_dump):
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    _dump_pydantic_v2(value),
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
+
+        if hasattr(value, "dict") and callable(value.dict):
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    value.dict(),
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
+
+        if dataclasses.is_dataclass(value):
+            with _guard(value, _seen):
+                return {
+                    f.name: _to_jsonable(
+                        getattr(value, f.name),
+                        _seen,
+                        _depth=_depth + 1,
+                        _allow_dunder_dict=False,
+                    )
+                    for f in dataclasses.fields(value)
+                }
+
+        if _allow_dunder_dict and not callable(value) and hasattr(value, "__dict__"):
+            with _guard(value, _seen):
+                return _to_jsonable(
+                    value.__dict__,
+                    _seen,
+                    _depth=_depth + 1,
+                    _allow_dunder_dict=False,
+                )
+
+    return value
+
+
 def serialize_tool_result(result: Any) -> str:
     """
     Serialize a tool execution result to a JSON string.
 
     Handles various data types including:
-    - MCP CallToolResult envelopes (unwrapped to text)
+    - MCP CallToolResult envelopes (unwrapped to text, including double-encoded JSON)
     - Strings (returned as-is)
-    - Pydantic models (via model_dump)
-    - Lists of Pydantic models
-    - Objects with __dict__
+    - Pydantic models (via model_dump(mode="json") / dict()), including nested in containers
+    - Dataclasses (including slotted dataclasses) and common stdlib types
+      (datetime, date, time, UUID, Path, Decimal, Enum), including as dict keys
+    - Plain objects with __dict__ (top-level or direct elements of a top-level list;
+      nested plain objects, callables, and modules fall back to str())
     - JSON-serializable primitives
 
     Args:
@@ -135,40 +346,8 @@ def serialize_tool_result(result: Any) -> str:
         return result
 
     try:
-        # Handle lists of objects (most common case for collections)
-        if isinstance(result, list):
-            serialized_list = []
-            for item in result:
-                if hasattr(item, "model_dump"):
-                    # Pydantic v2 models
-                    serialized_list.append(item.model_dump())
-                elif hasattr(item, "dict") and callable(item.dict):
-                    # Pydantic v1 models (fallback)
-                    serialized_list.append(item.dict())
-                elif hasattr(item, "__dict__"):
-                    # Regular objects with __dict__
-                    serialized_list.append(item.__dict__)
-                else:
-                    # Primitive types or already serializable
-                    serialized_list.append(item)
-            return json.dumps(serialized_list)
-
-        # Handle single Pydantic models
-        if hasattr(result, "model_dump"):
-            return json.dumps(result.model_dump())
-
-        # Fallback for Pydantic v1
-        if hasattr(result, "dict") and callable(result.dict):
-            return json.dumps(result.dict())
-
-        # Handle objects with __dict__
-        if hasattr(result, "__dict__"):
-            return json.dumps(result.__dict__)
-
-        # Try direct JSON serialization for primitives, dicts, lists, etc.
-        return json.dumps(result)
-
-    except (TypeError, ValueError):
+        return json.dumps(_to_jsonable(result, set()))
+    except (TypeError, ValueError, RecursionError):
         # Final fallback: convert to string
         # This handles non-JSON-serializable objects gracefully
         return str(result)
