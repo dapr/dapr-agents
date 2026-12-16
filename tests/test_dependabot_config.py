@@ -13,6 +13,8 @@
 
 """Checks on ``.github/dependabot.yml``."""
 
+import tomllib
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
@@ -80,6 +82,19 @@ def test_pip_entries_are_security_updates_only() -> None:
     for entry in pip:
         assert entry["open-pull-requests-limit"] == 0
         assert "groups" not in entry
+
+
+def test_pip_entries_are_root_workspace_members() -> None:
+    # The pip entry comment and AGENTS.md say these projects are locked by
+    # the root uv.lock, which only holds if each one is a workspace member.
+    with (PROJECT_ROOT / "pyproject.toml").open("rb") as f:
+        members = tomllib.load(f)["tool"]["uv"]["workspace"]["members"]
+    for entry in _updates():
+        if entry["package-ecosystem"] != "pip":
+            continue
+        for d in _dirs(entry):
+            rel = d.lstrip("/")
+            assert any(fnmatch(rel, m) for m in members), d
 
 
 def test_every_entry_keeps_a_schedule() -> None:
