@@ -279,7 +279,10 @@ def test_start_event_only_history_yields_the_same_headers_as_own_history(mock_ll
     other_event = SimpleNamespace(HasField=lambda name: name == "taskScheduled")
     own_history = activity_ctx({GRANT_TAG: "g-123"})
     own_history.get_propagated_history.return_value = SimpleNamespace(
-        get_events_by_instance_id=lambda instance_id: [start_event] + [other_event] * 50
+        # The start event sits mid-history, so the reader must scan for it.
+        get_events_by_instance_id=lambda instance_id: (
+            [other_event] * 3 + [start_event] + [other_event] * 50
+        )
     )
 
     from_start_only = json.loads(run_echo_tool(agent, start_only))
