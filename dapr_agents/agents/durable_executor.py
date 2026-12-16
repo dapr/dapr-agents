@@ -44,6 +44,7 @@ workflow of the earlier attempt (their instance ids are deterministic).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Any, Dict, Optional
@@ -65,7 +66,11 @@ from dapr_agents.agents.executors import (
     ToolCallDecision,
 )
 from dapr_agents.agents.executors.binding import ExecutorBinding
-from dapr_agents.agents.executors.observer import ExecutorRunInfo, ExecutorRunObserver
+from dapr_agents.agents.executors.observer import (
+    ExecutorRunInfo,
+    ExecutorRunObserver,
+    resolve_agent_description,
+)
 from dapr_agents.tool.workflow.activity_bridge import (
     ActivityToolContext,
     bridge_workflow_tools,
@@ -399,15 +404,23 @@ class DurableExecutorMixin:
                 round=round_,
                 session_id=session_id,
                 model=_executor_model(executor),
+                description=resolve_agent_description(self),
             )
         )
-        recorder = ExecutorRunRecorder(self, emitter=emitter, observer=observer)
-        recorder.set_session_id(session_id)
+        try:
+            recorder = ExecutorRunRecorder(self, emitter=emitter, observer=observer)
+            recorder.set_session_id(session_id)
 
-        stream = executor.run(
-            task or "", session_id=session_id, context=payload.get("context")
-        )
+            stream = executor.run(
+                task or "", session_id=session_id, context=payload.get("context")
+            )
+        except BaseException as exc:
+            # The observer owns a span and the invocation marker from its
+            # creation; release both if setup fails before the run's finally.
+            observer.finish(exc)
+            raise
         failure: Optional[BaseException] = None
+        cancelled: Optional[BaseException] = None
         try:
             async for event in stream:
                 if recorder.handle(event):
@@ -415,6 +428,10 @@ class DurableExecutorMixin:
             if recorder.terminal_error is not None:
                 failure = AgentError(recorder.terminal_error)
             return recorder.result()
+        except asyncio.CancelledError as exc:
+            # Not an ``Exception``: record it so the span is not marked OK.
+            cancelled = exc
+            raise
         except AgentError as exc:
             failure = exc
             raise
@@ -429,10 +446,15 @@ class DurableExecutorMixin:
                 if failure is not None:
                     recorder.fail(failure)
             finally:
-                observer.finish(failure)
-                if emitter is not None:
-                    emitter.close()
-                await stream.aclose()
+                # Close the stream first: its cleanup may reset contexts it
+                # set, and the observer's span context and invocation marker
+                # must be released after that, in reverse order of attach.
+                try:
+                    await stream.aclose()
+                finally:
+                    observer.finish(failure if failure is not None else cancelled)
+                    if emitter is not None:
+                        emitter.close()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -468,22 +490,30 @@ class DurableExecutorMixin:
                 round=round_,
                 session_id=session_id,
                 model=_executor_model(executor),
+                description=resolve_agent_description(self),
             )
         )
-        recorder = LegacyExecutorRunRecorder(
-            self,
-            instance_id=instance_id,
-            entry=entry,
-            round=round_,
-            emitter=emitter,
-            observer=observer,
-        )
-        recorder.set_session_id(session_id)
+        try:
+            recorder = LegacyExecutorRunRecorder(
+                self,
+                instance_id=instance_id,
+                entry=entry,
+                round=round_,
+                emitter=emitter,
+                observer=observer,
+            )
+            recorder.set_session_id(session_id)
 
-        stream = executor.run(
-            task or "", session_id=session_id, context=payload.get("context")
-        )
+            stream = executor.run(
+                task or "", session_id=session_id, context=payload.get("context")
+            )
+        except BaseException as exc:
+            # The observer owns a span and the invocation marker from its
+            # creation; release both if setup fails before the run's finally.
+            observer.finish(exc)
+            raise
         failure: Optional[BaseException] = None
+        cancelled: Optional[BaseException] = None
         state_conflict = False
         try:
             async for event in stream:
@@ -501,6 +531,10 @@ class DurableExecutorMixin:
             failure = exc
             state_conflict = True
             raise
+        except asyncio.CancelledError as exc:
+            # Not an ``Exception``: record it so the span is not marked OK.
+            cancelled = exc
+            raise
         except AgentError as exc:
             failure = exc
             raise
@@ -517,10 +551,15 @@ class DurableExecutorMixin:
                 if not state_conflict:
                     recorder.flush()
             finally:
-                observer.finish(failure)
-                if emitter is not None:
-                    emitter.close()
-                await stream.aclose()
+                # Close the stream first: its cleanup may reset contexts it
+                # set, and the observer's span context and invocation marker
+                # must be released after that, in reverse order of attach.
+                try:
+                    await stream.aclose()
+                finally:
+                    observer.finish(failure if failure is not None else cancelled)
+                    if emitter is not None:
+                        emitter.close()
 
     def _record_executor_task(
         self, instance_id: str, task: Optional[str], source: Optional[str], entry: Any
