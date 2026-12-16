@@ -101,6 +101,18 @@ def test_pip_entries_are_root_workspace_members() -> None:
             assert any(fnmatch(rel, m) for m in members), d
 
 
+def test_workspace_members_exist() -> None:
+    # A renamed example leaves a stale member path behind, and the project
+    # at the new path silently drops out of the root uv.lock.
+    with (PROJECT_ROOT / "pyproject.toml").open("rb") as f:
+        members = tomllib.load(f)["tool"]["uv"]["workspace"]["members"]
+    for member in members:
+        matches = list(PROJECT_ROOT.glob(member))
+        assert matches, member
+        for path in matches:
+            assert (path / "pyproject.toml").is_file(), member
+
+
 def test_every_entry_keeps_a_schedule() -> None:
     for entry in _updates():
         assert entry["schedule"]["interval"] == "daily"
