@@ -27,7 +27,7 @@ import pytest
 from dapr_agents.agents.executor_run import (
     EXECUTOR_FAILED_KEY,
     EXECUTOR_PAUSED_KEY,
-    ExecutorRunRecorder,
+    LegacyExecutorRunRecorder,
     PausedExecutorRun,
 )
 from dapr_agents.agents.executors import (
@@ -50,6 +50,7 @@ from dapr.ext.workflow import MCPToolDef
 from tests.agents.durableagent.test_durable_executor import (  # noqa: F401
     _make_agent,
     _ScriptedExecutor,
+    old_path_executor,
     patch_dapr_check,
     setup_env,
 )
@@ -75,6 +76,12 @@ class _ApprovalExecutor(_ScriptedExecutor):
     def bind(self, binding: ExecutorBinding) -> "_ApprovalExecutor":
         self.bindings.append(binding)
         return self
+
+
+class _AliasingApprovalExecutor(_ApprovalExecutor):
+    """Maps a caller's session id to its own session the same way every time."""
+
+    supports_caller_session_alias = True
 
 
 class _RecordingObserver(ExecutorRunObserver):
@@ -141,6 +148,7 @@ class _WorkflowDriver:
         ctx = Mock()
         ctx.instance_id = "wf-1"
         ctx.is_replaying = False
+        ctx.is_patched.return_value = False  # old path
         ctx.current_utc_datetime.isoformat.return_value = "2026-01-01T00:00:00"
         ctx.call_activity = Mock(side_effect=self._activity)
         ctx.wait_for_external_event = Mock(return_value=self.event_task)
@@ -187,8 +195,8 @@ class _WorkflowDriver:
                 return stop.value
 
 
-def _approval_agent(max_iterations: int = 1):
-    agent = _make_agent(_ApprovalExecutor([]))
+def _approval_agent(max_iterations: int = 1, executor_cls=_ApprovalExecutor):
+    agent = _make_agent(executor_cls([]))
     agent.execution.max_iterations = max_iterations
     return agent
 
@@ -321,6 +329,27 @@ class TestApprovalLoop:
         first, resume = driver.run_inputs()
         assert first["session_id"] == "caller-session"
         assert resume["session_id"] == "caller-session"
+
+    def test_resume_uses_paused_session_by_default(self):
+        # The executor paused in a session of its own for the caller's id.
+        agent = _approval_agent()
+        driver = _WorkflowDriver(
+            agent, [_paused(), {"role": "assistant", "content": "ok"}]
+        )
+        driver.run({"task": "pay", "session_id": "project-42-issue-7"})
+        first, resume = driver.run_inputs()
+        assert first["session_id"] == "project-42-issue-7"
+        assert resume["session_id"] == SESSION
+
+    def test_resume_keeps_caller_session_when_executor_aliases_it(self):
+        agent = _approval_agent(executor_cls=_AliasingApprovalExecutor)
+        driver = _WorkflowDriver(
+            agent, [_paused(), {"role": "assistant", "content": "ok"}]
+        )
+        driver.run({"task": "pay", "session_id": "project-42-issue-7"})
+        first, resume = driver.run_inputs()
+        assert first["session_id"] == "project-42-issue-7"
+        assert resume["session_id"] == "project-42-issue-7"
 
 
 class TestPausedExecutorRun:
@@ -603,14 +632,14 @@ class TestStreamingAndObserver:
 
     def test_no_emitter_without_stream_context(self):
         agent = _make_agent(_ApprovalExecutor([]))
-        assert agent._executor_stream_emitter("i", 0, _entry()) is None
+        assert agent._executor_stream_emitter("i", 0, _entry().stream_context) is None
 
     def test_emitter_turn_follows_round(self):
         agent = _make_agent(_ApprovalExecutor([]))
         entry = _entry()
         entry.stream_context = {"listener_config": {"type": "in_process"}}
         with patch.object(agent, "_build_stream_emitter", return_value="e") as build:
-            assert agent._executor_stream_emitter("i", 2, entry) == "e"
+            assert agent._executor_stream_emitter("i", 2, entry.stream_context) == "e"
         assert build.call_args.kwargs["turn"] == 3
 
 
@@ -711,9 +740,72 @@ class TestClaudeInDurableAgent:
         assert options.resume == SESSION
         assert options.session_id is None
 
+    def test_approval_resumes_claude_session_from_caller_session(self, claude):
+        from claude_agent_sdk.types import DeferredToolUse
+
+        from dapr_agents.agents.executors.claude import session_uuid
+        from tests.executors.claude_fakes import result_message
+
+        make_agent, client, store = claude
+        agent = self._gated_agent(make_agent)
+        caller_session = "project-42-issue-7"
+        sid = session_uuid(caller_session)
+        tool_name = f"mcp__dapr__{get_weather.name}"
+        client.reset(
+            [
+                result_message(
+                    session_id=sid,
+                    result="",
+                    stop_reason="tool_deferred",
+                    deferred_tool_use=DeferredToolUse(
+                        id="t1", name=tool_name, input={"city": "P"}
+                    ),
+                )
+            ]
+        )
+        paused, _ = _consume(
+            agent,
+            {"task": "weather?", "instance_id": "i", "session_id": caller_session},
+        )
+        assert paused[EXECUTOR_PAUSED_KEY]["session_id"] == sid
+
+        # Approved in the workflow; Claude opts in to keeping the caller's id.
+        done = {"role": "assistant", "content": "sunny in P"}
+        driver = _WorkflowDriver(agent, [paused, done])
+        driver.run({"task": "weather?", "session_id": caller_session})
+        resume = driver.run_inputs()[1]
+        assert resume["session_id"] == caller_session
+
+        # The fake client saves no transcript; store the one the CLI would
+        # have left, paused on the deferred call.
+        key = {"project_key": agent.executor.project_key, "session_id": sid}
+        deferred = {
+            "type": "attachment",
+            "uuid": "a-t1",
+            "attachment": {
+                "type": "hook_deferred_tool",
+                "toolUseID": "t1",
+                "toolName": tool_name,
+                "toolInput": {"city": "P"},
+            },
+        }
+        asyncio.run(store.append(key, [{"type": "user", "uuid": "u1"}, deferred]))
+        # Queue the resume response without clearing the initial client.
+        client.responses = [[result_message(session_id=sid, result="sunny in P")]]
+        result, _ = _consume(agent, resume)
+
+        assert result == done
+        # Each run opens its own SDK client; the resumed one picks up the
+        # session the initial one started.
+        initial, resumed = client.instances
+        assert initial.options.session_id == sid
+        assert resumed.options.resume == initial.options.session_id
+        assert resumed.options.session_id is None
+        assert resumed.prompt is None
+
 
 def _recorder(agent):
-    return ExecutorRunRecorder(
+    return LegacyExecutorRunRecorder(
         agent,
         instance_id="wf-1",
         entry=_entry(),

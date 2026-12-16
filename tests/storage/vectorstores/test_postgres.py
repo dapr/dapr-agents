@@ -144,3 +144,59 @@ class TestUpdateFalsyValues:
         query = pg_modules.execute.call_args[0][0]
         assert "document = %s" not in query
         assert "metadata = %s" in query
+
+
+class _RecordingEmbedder(EmbedderBase):
+    seen_inputs: List[Any] = []
+
+    def embed(self, query, **kwargs) -> List[Any]:
+        self.seen_inputs.append(query)
+        return [[0.1, 0.2] for _ in query]
+
+    def __call__(self, query, **kwargs) -> List[Any]:
+        return self.embed(query, **kwargs)
+
+
+class TestAddIterableDocuments:
+    def test_generator_documents_without_embeddings_or_ids(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        embedder = _RecordingEmbedder(seen_inputs=[])
+        pg_store = PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=embedder,
+            embedding_dim=2,
+        )
+        pg_modules.execute.reset_mock()
+
+        ids = pg_store.add(doc for doc in ("alpha", "beta"))
+
+        assert len(ids) == 2
+        assert embedder.seen_inputs == [["alpha", "beta"]]
+        executed_params = [call.args[1] for call in pg_modules.execute.call_args_list]
+        assert len(executed_params) == 2
+        assert [row[1] for row in executed_params] == ["alpha", "beta"]
+        assert [row[0] for row in executed_params] == ids
+
+    def test_generator_documents_with_explicit_embeddings_and_ids(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        pg_store = PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            embedding_dim=2,
+        )
+        pg_modules.execute.reset_mock()
+
+        ids = pg_store.add(
+            iter(["first", "second"]),
+            embeddings=[[0.1, 0.2], [0.3, 0.4]],
+            ids=["id-1", "id-2"],
+        )
+
+        assert ids == ["id-1", "id-2"]
+        executed_params = [call.args[1] for call in pg_modules.execute.call_args_list]
+        assert [(row[0], row[1]) for row in executed_params] == [
+            ("id-1", "first"),
+            ("id-2", "second"),
+        ]

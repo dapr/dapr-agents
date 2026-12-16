@@ -149,12 +149,16 @@ def split_messages(
     """Pull system messages into Anthropic's top-level `system` param.
 
     Returns block lists (not joined strings) when any system message arrived
-    as blocks, so `cache_control` markers survive translation.
+    as blocks, so `cache_control` markers survive translation. Consecutive
+    `tool` messages are coalesced into a single `user` message containing all
+    `tool_result` blocks, as required by Anthropic's Messages API for parallel
+    tool calls.
     """
     system_strs: list[str] = []
     system_blocks: list[dict[str, Any]] = []
     has_structured_system = False
     out: list[dict[str, Any]] = []
+    last_was_tool_result = False
 
     for msg in normalized:
         role = msg.get("role")
@@ -168,9 +172,15 @@ def split_messages(
                 has_structured_system = True
                 system_blocks.extend(content)
         elif role == "tool":
-            out.append(as_tool_result(msg))
+            tool_turn = as_tool_result(msg)
+            if last_was_tool_result:
+                out[-1]["content"].extend(tool_turn["content"])
+            else:
+                out.append(tool_turn)
+                last_was_tool_result = True
         elif role == "assistant" and msg.get("tool_calls"):
             out.append(as_assistant_with_tool_use(msg))
+            last_was_tool_result = False
         else:
             # Anthropic user/assistant turns only accept `role` and `content`.
             # Drop OpenAI-only keys (`name`, empty `tool_calls`, `function_call`,
@@ -180,6 +190,7 @@ def split_messages(
             if "content" in msg_clean:
                 msg_clean["content"] = _normalize_content_blocks(msg_clean["content"])
             out.append(msg_clean)
+            last_was_tool_result = False
 
     if has_structured_system:
         return system_blocks, out

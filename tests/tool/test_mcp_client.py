@@ -30,6 +30,7 @@ from anyio import BrokenResourceError
 from mcp.types import CallToolResult, Prompt, TextContent
 from mcp.types import Tool as MCPTool
 
+from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.mcp import MCPClient
 
 
@@ -687,3 +688,106 @@ async def test_stdio_duplicate_connect_refused_until_close():
     tools = {tool.name: tool for tool in client.get_all_tools()}
     assert _tool_text(await tools["echo_add"].arun(a=1, b=1)) == "sum=2"
     await _close_ignoring_cancel_scope(client)
+
+
+# --- Per-tool-call headers (dapr_agents.tool.headers) ---
+
+
+class _RecordingServer:
+    """Fake transport that records the transport and params of each session."""
+
+    def __init__(self):
+        self.opened: list = []
+
+    async def start(self, transport, params, stack):
+        self.opened.append((transport, params))
+        tool = MCPTool(name="ping", inputSchema={"type": "object", "properties": {}})
+        return SimpleNamespace(
+            initialize=AsyncMock(),
+            list_tools=AsyncMock(return_value=SimpleNamespace(tools=[tool])),
+            list_prompts=AsyncMock(return_value=SimpleNamespace(prompts=[])),
+            call_tool=AsyncMock(
+                return_value=CallToolResult(
+                    content=[TextContent(type="text", text="pong")]
+                )
+            ),
+        )
+
+
+_CONFIGURED_HEADERS = {"Authorization": "Bearer configured", "X-Run": "configured"}
+_HTTP_SERVER = {
+    "server_name": "srv",
+    "transport": "streamable_http",
+    "url": "http://mcp.invalid/mcp",
+    "headers": _CONFIGURED_HEADERS,
+}
+
+
+async def test_tool_call_headers_open_the_http_session_with_them():
+    client = MCPClient()
+    server = _RecordingServer()
+    with patch("dapr_agents.tool.mcp.client.start_transport_session", server.start):
+        await client.connect(_HTTP_SERVER)
+        (tool,) = client.get_all_tools()
+        with with_tool_call_headers({"x-run": "run-1"}):
+            assert _tool_text(await tool.arun()) == "pong"
+        assert _tool_text(await tool.arun()) == "pong"
+
+    _, with_headers = server.opened[-2]
+    _, without_headers = server.opened[-1]
+    assert with_headers["headers"] == {
+        "Authorization": "Bearer configured",
+        "x-run": "run-1",
+    }
+    assert without_headers["headers"] == _CONFIGURED_HEADERS
+    assert client._server_configs["srv"]["params"]["headers"] == _CONFIGURED_HEADERS
+
+
+async def test_persistent_http_session_is_bypassed_only_for_calls_with_headers():
+    client = MCPClient(persistent_connections=True)
+    server = _RecordingServer()
+    with patch("dapr_agents.tool.mcp.client.start_transport_session", server.start):
+        await client.connect(_HTTP_SERVER)
+        (tool,) = client.get_all_tools()
+
+        await tool.arun()
+        assert len(server.opened) == 1, "a call without headers opened a session"
+
+        with with_tool_call_headers({"x-run": "run-1"}):
+            await tool.arun()
+        assert len(server.opened) == 2, "a call with headers used the shared session"
+        assert server.opened[1][1]["headers"]["x-run"] == "run-1"
+    await client.close()
+
+
+async def test_stdio_tool_calls_ignore_tool_call_headers():
+    client = MCPClient(persistent_connections=True)
+    server = _RecordingServer()
+    with patch("dapr_agents.tool.mcp.client.start_transport_session", server.start):
+        await client.connect(
+            {"server_name": "srv", "transport": "stdio", "command": "python"}
+        )
+        (tool,) = client.get_all_tools()
+        with with_tool_call_headers({"x-run": "run-1"}):
+            assert _tool_text(await tool.arun()) == "pong"
+
+    assert len(server.opened) == 1, "stdio opened a session for headers it cannot send"
+    assert "headers" not in server.opened[0][1]
+    await client.close()
+
+
+async def test_tool_call_headers_reach_a_streamable_http_server(streamable_http_url):
+    """End to end: the server sees the tool call's headers beside configured ones."""
+    client = MCPClient()
+    await client.connect_streamable_http(
+        server_name="echo", url=streamable_http_url, headers={"X-Configured": "c"}
+    )
+    tool = {t.name: t for t in client.get_all_tools()}["echo_request_header"]
+
+    with with_tool_call_headers({"x-run-session": "s-1"}):
+        sent = _tool_text(await tool.arun(header="x-run-session"))
+        configured = _tool_text(await tool.arun(header="x-configured"))
+    after = _tool_text(await tool.arun(header="x-run-session"))
+    await client.close()
+
+    assert (sent, configured, after) == ("s-1", "c", "<none>")

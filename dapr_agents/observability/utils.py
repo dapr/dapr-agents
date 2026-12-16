@@ -37,11 +37,14 @@ Technical Features:
 """
 
 import logging
+from contextlib import contextmanager
 from inspect import signature
 from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 
 from .constants import (
+    AGENT_INVOCATION_KEY,
     AttributeValue,
+    context_api,
     safe_json_dumps,
 )
 
@@ -336,9 +339,38 @@ def resolve_provider_name(instance: Any) -> str:
         return "nvidia"
     if "iflytek" in module:
         return "iflytek"
+    if "atlascloud" in module:
+        return "atlascloud"
     if "huggingface" in module:
         return "huggingface"
     return "unknown"
+
+
+# ============================================================================
+# Agent invocation helpers (GenAI semconv invoke_agent spans)
+# ============================================================================
+
+
+def is_root_agent_invocation() -> bool:
+    """Whether an ``invoke_agent`` span started now would be the outermost one.
+
+    Per the GenAI semantic conventions, an invocation is nested when it runs
+    within another agent invocation in the same process. Every invocation
+    span's code path runs inside :func:`agent_invocation_scope`, so the context
+    marker is the single source of truth. The current span is deliberately not
+    inspected: API-level, non-recording and remote spans expose no attributes.
+    """
+    return not context_api.get_value(AGENT_INVOCATION_KEY)
+
+
+@contextmanager
+def agent_invocation_scope() -> Iterator[None]:
+    """Mark the current context as running inside an agent invocation."""
+    token = context_api.attach(context_api.set_value(AGENT_INVOCATION_KEY, True))
+    try:
+        yield
+    finally:
+        context_api.detach(token)
 
 
 # ============================================================================
@@ -353,4 +385,6 @@ __all__ = [
     "extract_content_from_result",
     "serialize_tools_for_tracing",
     "resolve_provider_name",
+    "is_root_agent_invocation",
+    "agent_invocation_scope",
 ]

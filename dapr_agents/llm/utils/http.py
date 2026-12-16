@@ -12,7 +12,8 @@
 #
 
 from typing import Union
-import httpx
+
+from openai import Timeout
 
 
 class HTTPHelper:
@@ -21,15 +22,19 @@ class HTTPHelper:
     """
 
     @staticmethod
-    def configure_timeout(timeout: Union[int, float, dict]) -> httpx.Timeout:
+    def configure_timeout(timeout: Union[int, float, dict]) -> Timeout:
         """
-        Configure the timeout setting for the HTTP client.
+        Configure the timeout setting for the OpenAI SDK's HTTP client.
+
+        The timeout is built with the SDK's own ``openai.Timeout``, which is ``httpx.Timeout``
+        before openai 3 and ``httpx2.Timeout`` from openai 3 on: the SDK rejects the other one.
+
         :param timeout: Timeout in seconds or a dictionary of timeout configurations.
-        :return: An httpx.Timeout instance configured with the provided timeout.
+        :return: An ``openai.Timeout`` instance configured with the provided timeout.
         """
         if isinstance(timeout, (int, float)):
-            return httpx.Timeout(timeout)
+            return Timeout(timeout)
         elif isinstance(timeout, dict):
-            return httpx.Timeout(**timeout)
+            return Timeout(**timeout)
         else:
-            return httpx.Timeout(30)
+            return Timeout(30)

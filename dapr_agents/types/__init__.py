@@ -12,8 +12,15 @@
 #
 
 from .activation import ActivationCallback, ActivationContext
-from .agent import AgentStatus, AgentTaskEntry, AgentTaskStatus
-from .workflow import DaprWorkflowStatus
+from .agent import (
+    AgentStatus,
+    AgentTaskEntry,
+    AgentTaskStatus,
+    ToolChoice,
+    ToolExecutionMode,
+    OrchestrationMode,
+)
+from .workflow import DaprWorkflowStatus, WorkflowRunStart
 from .exceptions import (
     AgentError,
     AgentToolExecutorError,
@@ -21,6 +28,7 @@ from .exceptions import (
     PubSubNotAvailableError,
     StructureError,
     ToolError,
+    WorkflowStateConflictError,
 )
 from .graph import Node, Relationship
 from .llm import OpenAIChatCompletionParams, OpenAIModelConfig
@@ -62,13 +70,18 @@ __all__ = [
     "AgentStatus",
     "AgentTaskEntry",
     "AgentTaskStatus",
+    "ToolChoice",
+    "ToolExecutionMode",
+    "OrchestrationMode",
     "DaprWorkflowStatus",
+    "WorkflowRunStart",
     "AgentError",
     "AgentToolExecutorError",
     "FunCallBuilderError",
     "PubSubNotAvailableError",
     "StructureError",
     "ToolError",
+    "WorkflowStateConflictError",
     "Node",
     "Relationship",
     "OpenAIChatCompletionParams",

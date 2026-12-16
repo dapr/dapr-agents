@@ -17,6 +17,7 @@ import logging
 import requests
 
 from pydantic import BaseModel, Field, PrivateAttr
+from dapr_agents.tool.headers import get_tool_call_headers, merge_headers
 from dapr_agents.types import ToolError
 from urllib.parse import urlparse
 
@@ -150,13 +151,14 @@ class DaprHTTPClient(BaseModel):
             f"[HTTP] Sending POST request to '{url}' with input '{payload}' and headers '{self.headers}"
         )
 
+        # The current tool call's headers (see dapr_agents.tool.headers) may
+        # hold credentials, so they are added here, after the log line above.
+        headers = merge_headers(self.headers, get_tool_call_headers())
         match verb.upper():
             case "GET":
-                response = requests.get(url=str(url), headers=self.headers)
+                response = requests.get(url=str(url), headers=headers)
             case "POST":
-                response = requests.post(
-                    url=str(url), headers=self.headers, json=payload
-                )
+                response = requests.post(url=str(url), headers=headers, json=payload)
             case _:
                 raise ValueError(
                     f"Value for 'verb' not in expected format ['GET'|'POST']: {verb}"

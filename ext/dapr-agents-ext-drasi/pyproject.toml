@@ -21,13 +21,14 @@ version = "0.1.0"  # TODO: switch to dynamic versioning
 description = "Drasi extension for Dapr Agents"
 keywords = ["dapr", "agents", "drasi"]
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 license = {file = "LICENSE"}
 authors = [
     {name = "Dapr Authors", email = "dapr@dapr.io"}
 ]
 dependencies = [
     "dapr-agents>=1.0.6,<2.0.0",
+    "drasi-agent-router-contracts==0.1.0a1",
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -38,6 +39,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 [dependency-groups]
@@ -72,6 +74,11 @@ exclude = ["tests"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
+
+[tool.uv]
+# Workspace root config-settings applies when synced from the repository root;
+# this entry ensures compat editable mode is also used if this package is synced on its own.
+config-settings = { editable_mode = "compat" }
 
 [tool.uv.sources]
 dapr-agents = { workspace = true, editable = true }
