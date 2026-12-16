@@ -563,3 +563,147 @@ class TestValidationAndLegacyBehavior:
             {"role": "user", "content": "u2"},
             {"role": "assistant", "content": "a2"},
         ]
+
+    def test_http_post_run_rejects_invalid_conversation_id_with_422(self):
+        agent = _make_agent()
+        runner = AgentRunner()
+        app = FastAPI()
+
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "_wire_http_routes"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+        ):
+            runner.serve(agent, app=app)
+            client = TestClient(app)
+
+            for bad in ("", "bad/id", "conv:1", "a" * 129):
+                resp = client.post(
+                    "/agent/run",
+                    json={"task": "hello", "conversation_id": bad},
+                )
+                assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_direct_run_rejects_invalid_conversation_id(self):
+        agent = _make_agent()
+        runner = AgentRunner()
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            pytest.raises(ValueError, match="Invalid conversation_id"),
+        ):
+            await runner.run(agent, {"task": "hi", "conversation_id": "bad/id"})
+
+    @pytest.mark.asyncio
+    async def test_detached_run_without_wf_client_fails_closed(self):
+        agent = _make_agent()
+        runner = AgentRunner(wf_client=None)
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            patch.object(runner, "run_workflow_async", return_value="wf-no-client"),
+        ):
+            await runner.run(
+                agent,
+                {"task": "first", "conversation_id": "no-client-conv"},
+                wait=False,
+            )
+            with pytest.raises(ConversationConflictError):
+                await runner.run(
+                    agent, {"task": "second", "conversation_id": "no-client-conv"}
+                )
+
+    def test_active_conversations_is_bounded_and_releases_on_terminal_status(self):
+        agent = _make_agent()
+        wf_client = Mock()
+        wf_client.get_workflow_state.return_value = SimpleNamespace(
+            runtime_status=SimpleNamespace(name="COMPLETED"),
+            to_json=lambda: {"instance_id": "wf-term"},
+        )
+        runner = AgentRunner(wf_client=wf_client)
+        app = FastAPI()
+
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "_wire_http_routes"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            patch.object(runner, "run_workflow_async", return_value="wf-term"),
+            patch.object(runner, "_MAX_ACTIVE_CONVERSATIONS", 2),
+        ):
+            runner.serve(agent, app=app)
+            client = TestClient(app)
+
+            client.post("/agent/run", json={"task": "1", "conversation_id": "c1"})
+            client.post("/agent/run", json={"task": "2", "conversation_id": "c2"})
+            client.post("/agent/run", json={"task": "3", "conversation_id": "c3"})
+            assert len(runner._active_conversations) == 2
+            assert (agent.name, "c1") not in runner._active_conversations
+
+            # Observing terminal status via status endpoint releases matching entries.
+            c3_instance_id = runner._active_conversations[(agent.name, "c3")]
+            resp = client.get(f"/agent/instances/{c3_instance_id}")
+            assert resp.status_code == 200
+            assert (agent.name, "c3") not in runner._active_conversations
+
+    def test_save_conversation_is_idempotent_on_retry(self):
+        store = _KeyedInMemoryStore()
+        agent = _make_agent(memory_cfg=AgentMemoryConfig(store=store))
+        act_ctx = Mock()
+        act_ctx.workflow_id = "wf-retry-1"
+
+        payload = {
+            "conversation_id": "retry-conv",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+        }
+        agent.save_conversation(act_ctx, payload)
+        agent.save_conversation(act_ctx, payload)
+
+        loaded = agent.load_conversation(act_ctx, {"conversation_id": "retry-conv"})
+        assert loaded == [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ]
+
+    def test_dapr_state_memory_save_turn_idempotent_single_write(self):
+        state_data = {}
+
+        def _get_state(key, **_kw):
+            if key not in state_data:
+                return SimpleNamespace(data=None, etag=None)
+            return SimpleNamespace(
+                data=state_data[key].encode("utf-8"),
+                etag="etag-1",
+            )
+
+        def _save_state(key, value, state_metadata=None, etag=None):
+            state_data[key] = value
+
+        with patch(
+            "dapr_agents.memory.daprstatestore.DaprStateStore"
+        ) as mock_store_cls:
+            dapr_store = mock_store_cls.return_value
+            dapr_store.get_state.side_effect = _get_state
+            dapr_store.save_state.side_effect = _save_state
+
+            mem = ConversationDaprStateMemory(
+                store_name="statestore", agent_name="ConvAgent"
+            )
+
+            msgs = [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ]
+            mem.save_turn_idempotent(
+                msgs, "conv:idemp", turn_instance_id="wf-1", ttl_in_seconds=60
+            )
+            assert dapr_store.save_state.call_count == 1
+
+            # Retry with the same turn_instance_id skips without writing again.
+            mem.save_turn_idempotent(
+                msgs, "conv:idemp", turn_instance_id="wf-1", ttl_in_seconds=60
+            )
+            assert dapr_store.save_state.call_count == 1

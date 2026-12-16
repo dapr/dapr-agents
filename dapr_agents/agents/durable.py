@@ -6288,17 +6288,32 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
     def save_conversation(
         self, ctx: wf.WorkflowActivityContext, payload: Dict[str, Any]
     ) -> None:
-        """Append completed turn messages for a caller-supplied ``conversation_id``."""
+        """Append completed turn messages once per workflow instance for ``conversation_id``."""
         conversation_id = payload.get("conversation_id")
         messages: List[Dict[str, Any]] = list(payload.get("messages") or [])
         if not conversation_id or not messages or self.memory is None:
             return
         key = self._conversation_memory_key(conversation_id)
+        turn_id = getattr(ctx, "workflow_id", None) or payload.get("instance_id")
         ttl = self._memory.conversation_ttl_seconds
-        if isinstance(self.memory, ConversationDaprStateMemory) and ttl is not None:
-            self.memory.add_messages(messages, key, ttl_in_seconds=ttl)
-        else:
-            self.memory.add_messages(messages, key)
+        if isinstance(self.memory, ConversationDaprStateMemory) and turn_id:
+            self.memory.save_turn_idempotent(
+                messages,
+                key,
+                turn_instance_id=str(turn_id),
+                ttl_in_seconds=ttl,
+            )
+            return
+
+        if turn_id:
+            existing = self.memory.get_messages(key)
+            if any(
+                isinstance(m, dict) and m.get("_turn_instance_id") == str(turn_id)
+                for m in existing
+            ):
+                return
+            messages = [{**m, "_turn_instance_id": str(turn_id)} for m in messages]
+        self.memory.add_messages(messages, key)
 
     def _standard_activities(self) -> tuple[Callable[..., Any], ...]:
         """Activities every DurableAgent registers for the standard loop."""

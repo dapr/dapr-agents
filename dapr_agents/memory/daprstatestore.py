@@ -164,6 +164,76 @@ class ConversationDaprStateMemory(MemoryBase):
                 message, workflow_instance_id, ttl_in_seconds=ttl_in_seconds
             )
 
+    def save_turn_idempotent(
+        self,
+        messages: List[Union[Dict[str, Any], BaseMessage]],
+        workflow_instance_id: str,
+        *,
+        turn_instance_id: str,
+        ttl_in_seconds: Optional[int] = None,
+    ) -> None:
+        """Atomically append a completed turn's messages once, keyed by ``turn_instance_id``.
+
+        Performs a single etag-guarded read-modify-write and skips appending if
+        any stored message already carries ``_turn_instance_id == turn_instance_id``.
+        """
+        if not messages:
+            return
+        key = self._memory_key(workflow_instance_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prepared: List[Dict[str, Any]] = []
+        for message in messages:
+            msg_dict = dict(self._convert_to_dict(message))
+            msg_dict["createdAt"] = now_iso
+            msg_dict["_turn_instance_id"] = turn_instance_id
+            prepared.append(msg_dict)
+
+        max_attempts = 10
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self.dapr_store.get_state(
+                    key,
+                    state_metadata={"contentType": "application/json"},
+                )
+                if response and response.data:
+                    existing = json.loads(response.data)
+                    etag = response.etag
+                else:
+                    existing = []
+                    etag = None
+
+                if any(
+                    isinstance(m, dict)
+                    and m.get("_turn_instance_id") == turn_instance_id
+                    for m in existing
+                ):
+                    return
+
+                existing.extend(prepared)
+                save_metadata: Dict[str, str] = {"contentType": "application/json"}
+                if ttl_in_seconds is not None and ttl_in_seconds > 0:
+                    save_metadata["ttlInSeconds"] = str(ttl_in_seconds)
+                self.dapr_store.save_state(
+                    key,
+                    json.dumps(existing),
+                    state_metadata=save_metadata,
+                    etag=etag,
+                )
+                return
+            except Exception as exc:
+                if attempt == max_attempts:
+                    logger.exception(
+                        f"Failed to save turn for {key} after {max_attempts} attempts: {exc}",
+                    )
+                    raise
+                logger.warning(
+                    f"Conflict saving turn for {key} (attempt {attempt}/{max_attempts}): {exc}, retrying...",
+                )
+                import random
+                import time
+
+                time.sleep(min(0.1 * attempt, 0.5) * (1 + random.uniform(0, 0.25)))
+
     def add_interaction(
         self,
         user_message: Union[Dict[str, Any], BaseMessage],
