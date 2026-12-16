@@ -27,7 +27,7 @@ authors = [
     {name = "Dapr Authors", email = "dapr@dapr.io"}
 ]
 dependencies = [
-    "dapr[fastapi,workflow]>=1.19.0rc4,<1.20.0",
+    "dapr[fastapi,workflow]>=1.19.1,<1.20.0",
     "pydantic>=2.11.3,<3.0.0",
     "jinja2>=3.1.0,<4.0.0",
     "pyyaml>=6.0.1,<7.0.0",
@@ -140,7 +140,9 @@ config-settings = { editable_mode = "compat" }
 [tool.uv.exclude-newer-package]
 # Explicit UTC timestamps — bare dates would otherwise be evaluated in the
 # local timezone, producing different timestamps on developer machines vs. CI.
-dapr = "2026-10-22T00:00:00Z"
+# Admit dapr 1.19.1 for PropagationScope.START_EVENT_ONLY; remove after
+# 2026-12-21T22:00:00Z, when it is older than the seven-day cooldown.
+dapr = "2026-12-14T22:00:00Z"
 anthropic = "2026-08-23T00:00:00Z"
 # Admit the published router contract only; remove after 2026-10-17T00:40:00Z,
 # when 0.1.0a1 is older than the repository's seven-day cooldown.

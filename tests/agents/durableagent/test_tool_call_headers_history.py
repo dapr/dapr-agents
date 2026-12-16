@@ -230,7 +230,7 @@ def test_run_tool_requests_propagation_when_configured(mock_llm, mock_ctx, mode)
 
     assert calls, "no run_tool activity was scheduled"
     for c in calls:
-        assert c[1]["propagation"] is PropagationScope.OWN_HISTORY
+        assert c[1]["propagation"] is PropagationScope.START_EVENT_ONLY
 
 
 @pytest.mark.parametrize(
