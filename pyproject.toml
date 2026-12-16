@@ -140,6 +140,8 @@ config-settings = { editable_mode = "compat" }
 [tool.uv.exclude-newer-package]
 # Explicit UTC timestamps — bare dates would otherwise be evaluated in the
 # local timezone, producing different timestamps on developer machines vs. CI.
+# Admit dapr 1.19.1 for PropagationScope.START_EVENT_ONLY; remove after
+# 2026-12-21T22:00:00Z, when it is older than the seven-day cooldown.
 dapr = "2026-12-14T22:00:00Z"
 anthropic = "2026-08-23T00:00:00Z"
 # Admit the published router contract only; remove after 2026-10-17T00:40:00Z,
