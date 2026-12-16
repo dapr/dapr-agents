@@ -524,6 +524,7 @@ class TestValidationAndLegacyBehavior:
         ctx.instance_id = "wf-orch"
         ctx.current_utc_datetime = datetime(2026, 12, 17, 1, 0, 0, tzinfo=UTC)
         ctx.is_patched.return_value = True
+        ctx.is_replaying = False
         gen = agent.agent_workflow(
             ctx, {"task": "hello", "conversation_id": "ignored-conv"}
         )
@@ -535,3 +536,30 @@ class TestValidationAndLegacyBehavior:
             except StopIteration:
                 pass
         assert any("ignored-conv" in rec.message for rec in caplog.records)
+
+        # Replay should not re-emit the warning.
+        caplog.clear()
+        ctx.is_replaying = True
+        gen_replay = agent.agent_workflow(
+            ctx, {"task": "hello", "conversation_id": "ignored-conv"}
+        )
+        with caplog.at_level("WARNING"):
+            try:
+                next(gen_replay)
+            except StopIteration:
+                pass
+        assert not any("ignored-conv" in rec.message for rec in caplog.records)
+
+    def test_trim_conversation_history_drops_leading_orphaned_assistant_turn(self):
+        msgs = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+        ]
+        # Budget fits [a1, u2, a2] (6 chars) but not u1; leading a1 should be dropped.
+        trimmed = DurableAgent._trim_conversation_history(msgs, max_chars=6)
+        assert trimmed == [
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+        ]

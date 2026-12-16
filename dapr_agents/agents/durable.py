@@ -712,8 +712,10 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         turn = 0
         _workflow_exc: Optional[Exception] = None
         conversation_id = message.get("conversation_id")
-        if conversation_id and (
-            self._orchestration_strategy or self.executor is not None
+        if (
+            conversation_id
+            and (self._orchestration_strategy or self.executor is not None)
+            and not ctx.is_replaying
         ):
             logger.warning(
                 f"Agent {self.name} received conversation_id={conversation_id!r}, "
@@ -6251,6 +6253,10 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             kept.append(msg)
             total += content_len
         kept.reverse()
+        # Avoid starting loaded history with an orphaned assistant/non-user turn.
+        if any(msg.get("role") == "user" for msg in kept):
+            while kept and kept[0].get("role") != "user":
+                kept.pop(0)
         return kept
 
     def load_conversation(
