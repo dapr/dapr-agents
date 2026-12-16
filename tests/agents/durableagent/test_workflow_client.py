@@ -165,7 +165,7 @@ class TestSuppliedWorkflowClient:
         agent = _make_agent(executor=executor, workflow_client=fake.client)
         agent.tool_executor.register_tool(agent_to_tool("helper", "Helps"))
 
-        agent._bind_executor("parent", 0, SimpleNamespace(stream_context=None))
+        agent._bind_executor("parent", 0, None)
         (helper,) = [t for t in executor.bindings[-1].tools if t.name == "helper"]
         await helper.arun(task="summarize")
 
@@ -173,6 +173,19 @@ class TestSuppliedWorkflowClient:
         workflow, payload, _ = fake.scheduled[0]
         assert workflow.endswith("helper.workflow")
         assert payload["task"] == "summarize"
+        assert default_client_calls == []
+
+    def test_history_read_goes_through_supplied_client(self, default_client_calls):
+        fake = _FakeWorkflowClient()
+        # The agent reads history through the durabletask client the workflow
+        # client wraps: the public accessor drops activity payloads.
+        durabletask_client = MagicMock()
+        durabletask_client.get_instance_history.return_value = ["started"]
+        fake.client._DaprWorkflowClient__obj = durabletask_client
+        agent = _make_agent(workflow_client=fake.client)
+
+        assert agent._instance_history("wf-1") == ["started"]
+        durabletask_client.get_instance_history.assert_called_once_with("wf-1")
         assert default_client_calls == []
 
     def test_approval_event_goes_through_supplied_client(self, default_client_calls):

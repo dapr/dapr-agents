@@ -118,6 +118,7 @@ def mock_ctx():
     ctx = DaprWorkflowContext()
     ctx.instance_id = "wf-headers-test"
     ctx.is_replaying = False
+    ctx.is_patched = Mock(return_value=False)  # old path
     ctx.call_activity = Mock()
     ctx.set_custom_status = Mock()
     ctx.current_utc_datetime = Mock()
