@@ -63,6 +63,27 @@ def test_add_message_records_created_at_in_utc(monkeypatch):
     assert parsed != naive_local.replace(tzinfo=timezone.utc)
 
 
+def test_add_message_does_not_mutate_callers_dict():
+    """add_message must not add ``createdAt`` to the caller's own message dict.
+
+    ``_convert_to_dict`` returns dict inputs as-is, so updating it in place leaked
+    ``createdAt`` into the caller's object. Only the persisted copy should get it.
+    """
+    memory = _make_memory()
+    msg = {"role": "user", "content": "hi"}
+
+    memory.add_message(msg, "wf-1")
+
+    # Caller's dict is untouched.
+    assert msg == {"role": "user", "content": "hi"}
+    # The persisted copy still carries createdAt.
+    saved_value = memory.dapr_store.save_state.call_args.args[1]
+    stored = json.loads(saved_value)[0]
+    assert stored["role"] == "user"
+    assert stored["content"] == "hi"
+    assert "createdAt" in stored
+
+
 def test_get_messages_returns_most_recent_when_over_limit():
     """get_messages(limit=N) must return the N most recently added messages, not
     the N oldest.
