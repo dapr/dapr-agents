@@ -14,6 +14,7 @@
 import asyncio
 import functools
 import logging
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from ..constants import (
@@ -32,7 +33,7 @@ from ..constants import (
 )
 from ..context_propagation import create_child_span_with_context
 from ..context_storage import get_workflow_context
-from ..utils import safe_json_dumps
+from ..utils import agent_invocation_scope, safe_json_dumps
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +105,12 @@ class WorkflowActivityRegistrationWrapper:
                     agent_name, activity_name, instance_id, span_kind, payload
                 )
 
-                with create_child_span_with_context(
-                    self._tracer, span_name, otel_context, attributes
-                ) as span:
+                with (
+                    create_child_span_with_context(
+                        self._tracer, span_name, otel_context, attributes
+                    ) as span,
+                    self._invocation_scope(span_kind),
+                ):
                     try:
                         result = await fn(*activity_args, **activity_kwargs)
                         self._record_output(span, result)
@@ -129,9 +133,12 @@ class WorkflowActivityRegistrationWrapper:
                 agent_name, activity_name, instance_id, span_kind, payload
             )
 
-            with create_child_span_with_context(
-                self._tracer, span_name, otel_context, attributes
-            ) as span:
+            with (
+                create_child_span_with_context(
+                    self._tracer, span_name, otel_context, attributes
+                ) as span,
+                self._invocation_scope(span_kind),
+            ):
                 try:
                     result = fn(*activity_args, **activity_kwargs)
                     self._record_output(span, result)
@@ -179,6 +186,14 @@ class WorkflowActivityRegistrationWrapper:
                     "Failed to extract workflow_id from inner context", exc_info=True
                 )
         return None
+
+    @staticmethod
+    def _invocation_scope(span_kind: str) -> Any:
+        """Mark TASK activities (reported as ``invoke_agent``) as invocations.
+
+        Agents started inside them, such as an executor run, are then nested.
+        """
+        return agent_invocation_scope() if span_kind == TASK else nullcontext()
 
     @staticmethod
     def _determine_span_kind(activity_name: str) -> str:

@@ -319,6 +319,7 @@ class StructureHandler:
                 "dapr",
                 "litellm",
                 "iflytek",
+                "atlascloud",
                 "anthropic",
                 "claude",
             ):

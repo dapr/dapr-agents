@@ -23,7 +23,7 @@ emits OpenTelemetry spans (see ``dapr_agents.observability.wrappers.executor``).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from dapr_agents.agents.executors.event import AgentEvent
 
@@ -41,6 +41,7 @@ class ExecutorRunInfo:
             more for every approval resume).
         session_id: Session the run starts with, if already known.
         model: Model the executor is configured with, if it exposes one.
+        description: Free-form description of the hosting agent, if any.
     """
 
     agent_name: str
@@ -49,6 +50,27 @@ class ExecutorRunInfo:
     round: int = 0
     session_id: Optional[str] = None
     model: Optional[str] = None
+    description: Optional[str] = None
+
+
+def resolve_agent_description(agent: Any) -> Optional[str]:
+    """Best-effort free-form description of an agent.
+
+    Uses an explicit ``description`` when the agent (or its profile) has one,
+    otherwise the profile's goal, which is the agent's high-level objective.
+    Dependency-free so both ``agents`` and ``observability`` can import it.
+    """
+    profile = getattr(agent, "profile", None)
+    for source, attr in (
+        (agent, "description"),
+        (profile, "description"),
+        (profile, "goal"),
+        (agent, "goal"),
+    ):
+        value = getattr(source, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 class ExecutorRunObserver:

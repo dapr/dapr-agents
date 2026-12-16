@@ -41,7 +41,9 @@ class WorkflowRunStart:
     What a workflow run's start event records, as seen from one of its activities.
 
     The activity sees it only when the run scheduled the activity with history
-    propagation (``propagation=PropagationScope.OWN_HISTORY`` or wider).
+    propagation that includes the start event
+    (``propagation=PropagationScope.START_EVENT_ONLY``, ``OWN_HISTORY`` or
+    ``LINEAGE``).
 
     Attributes:
         instance_id: The workflow instance ID.

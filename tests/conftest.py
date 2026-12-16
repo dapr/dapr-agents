@@ -47,6 +47,10 @@ except ImportError:
     _real_mcp_schema_module = None
     _HAVE_REAL_MCP = False
 
+# The real workflow client, captured before the blanket dapr mock below hides
+# it, so tests can autospec fakes against its method signatures.
+from dapr.ext.workflow import DaprWorkflowClient as RealDaprWorkflowClient  # noqa: E402
+
 
 # Create mock modules for Dapr
 mock_dapr = MagicMock()
@@ -110,6 +114,28 @@ class MockDaprWorkflowContext:
         self.create_timer = MagicMock()
         self.continue_as_new = MagicMock()
         self.set_custom_status = MagicMock()
+
+    def is_patched(self, patch_name: str) -> bool:
+        return True
+
+
+@pytest.fixture
+def history_path_only(monkeypatch):
+    """Fail the test if it reaches a pre-patch (``_legacy``) DurableAgent method,
+    also through another name (an old-path fixture aliasing it)."""
+    from dapr_agents.agents.durable import DurableAgent
+
+    for name in [
+        n
+        for n in dir(DurableAgent)
+        if n.endswith("_legacy")
+        or getattr(getattr(DurableAgent, n, None), "__name__", "").endswith("_legacy")
+    ]:
+
+        def reached(*_args, _name=name, **_kwargs):
+            raise AssertionError(f"{_name} ran in a history-path test")
+
+        monkeypatch.setattr(DurableAgent, name, reached)
 
 
 class MockWorkflowActivityContext:

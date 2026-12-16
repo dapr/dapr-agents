@@ -38,6 +38,12 @@ class StateStoreError(RuntimeError):
     """Raised when high-level state operations fail."""
 
 
+# DaprInfra.get_agents_metadata catches this internal exception to isolate
+# non-object metadata without suppressing backend read failures.
+class _NonObjectStateError(StateStoreError):
+    """Identify non-object bulk payloads separately from backend read failures."""
+
+
 class StateStoreService:
     """
     High-level state helper that composes a `DaprStateStore` instance.
@@ -357,6 +363,10 @@ class StateStoreService:
 
         Returns:
             Mapping of logical key -> dict/model for keys that existed.
+
+        Raises:
+            StateStoreError: Stored state is invalid JSON, is not a JSON
+                object, or fails model validation. Empty/missing data is omitted.
         """
         qualified_keys = [self._qualify(k) for k in keys]
         logger.debug(
@@ -388,6 +398,10 @@ class StateStoreService:
                 raise StateStoreError(
                     f"State for key '{item.key}' is not valid JSON: {exc}"
                 ) from exc
+            if not isinstance(parsed, dict):
+                raise _NonObjectStateError(
+                    f"State for key '{item.key}' must be a dict, got {type(parsed)}"
+                )
             logical_key = self._strip_prefix(item.key)
             results[logical_key] = self._validate_model(
                 parsed, return_model=return_model
