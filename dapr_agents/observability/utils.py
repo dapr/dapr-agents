@@ -336,6 +336,8 @@ def resolve_provider_name(instance: Any) -> str:
         return "nvidia"
     if "iflytek" in module:
         return "iflytek"
+    if "atlascloud" in module:
+        return "atlascloud"
     if "huggingface" in module:
         return "huggingface"
     return "unknown"

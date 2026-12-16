@@ -184,14 +184,16 @@ class PostgresVectorStore(VectorStoreBase):
             raise ImportError("Required library 'psycopg' is missing.") from e
 
         try:
+            documents_list = list(documents)
+
             if embeddings is None:
-                embeddings = self.embedding_function(list(documents))
+                embeddings = self.embedding_function(documents_list)
                 logger.info(
                     "Generated embeddings using the provided embedding function."
                 )
 
             if ids is None:
-                ids = [str(uuid.uuid4()) for _ in documents]
+                ids = [str(uuid.uuid4()) for _ in documents_list]
 
             on_conflict_action = (
                 """
@@ -206,7 +208,7 @@ class PostgresVectorStore(VectorStoreBase):
 
             with self.pool.connection() as conn:
                 with conn.cursor() as cursor:
-                    for i, doc in enumerate(documents):
+                    for i, doc in enumerate(documents_list):
                         dimension = len(embeddings[i])
                         if not self.embedding_dim:
                             self._ensure_partial_index(dimension)
@@ -219,7 +221,7 @@ class PostgresVectorStore(VectorStoreBase):
                         """
                         cursor.execute(query, (ids[i], doc, metadata, embeddings[i]))
             logger.info(
-                f"{'Upserted' if upsert else 'Added'} {len(documents)} documents."
+                f"{'Upserted' if upsert else 'Added'} {len(documents_list)} documents."
             )
             return ids
         except Exception as e:

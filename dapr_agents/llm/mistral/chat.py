@@ -69,11 +69,8 @@ class MistralChatClient(MistralClientBase, ChatClientBase):
         Falls back to the `MISTRAL_MODEL` environment variable if not provided.
         Defaults to `mistral-large-latest` if the environment variable is missing.
         """
-        env_model = os.environ.get("MISTRAL_MODEL")
-        if env_model:
-            values["model"] = env_model
-        elif not values.get("model"):
-            values["model"] = "mistral-large-latest"
+        if not values.get("model"):
+            values["model"] = os.environ.get("MISTRAL_MODEL") or "mistral-large-latest"
         return values
 
     def model_post_init(self, __context: Any) -> None:
@@ -170,9 +167,23 @@ class MistralChatClient(MistralClientBase, ChatClientBase):
             logger.info("Calling Mistral ChatCompletion...")
             resp = self.client.chat.complete(**params)
 
+            raw_usage = getattr(resp, "usage", None)
+            usage = (
+                raw_usage.model_dump()
+                if raw_usage is not None and hasattr(raw_usage, "model_dump")
+                else raw_usage
+            )
+            metadata: Dict[str, Any] = {
+                "provider": "mistral",
+                "id": getattr(resp, "id", None),
+                "model": getattr(resp, "model", None),
+                "usage": usage,
+            }
+            created = getattr(resp, "created", None)
+            if isinstance(created, (int, float)):
+                metadata["created"] = created
+
             return LLMChatResponse(
-                id=resp.id,
-                model=resp.model,
                 results=[
                     {
                         "index": choice.index,
@@ -184,7 +195,7 @@ class MistralChatClient(MistralClientBase, ChatClientBase):
                     }
                     for choice in resp.choices
                 ],
-                usage=resp.usage.model_dump() if getattr(resp, "usage", None) else None,
+                metadata=metadata,
             )
 
         except Exception as e:

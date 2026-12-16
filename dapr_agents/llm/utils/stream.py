@@ -290,7 +290,7 @@ def process_choice_delta_stream(
 ) -> Iterator[LLMChatResponseChunk]:
     """Normalize streaming chat completion responses following the choice-delta format.
 
-    Used by OpenAI, Hugging Face, Nvidia, LiteLLM, and iFlytek to turn SDK chunk packets
+    Used by OpenAI, Hugging Face, Nvidia, LiteLLM, iFlytek, and Atlas Cloud to turn SDK chunk packets
     into standardized LLMChatResponseChunk objects, accumulating buffers per choice and
     yielding both partial and final chunks.
 
@@ -371,6 +371,7 @@ class StreamHandler:
                 "nvidia",
                 "litellm",
                 "iflytek",
+                "atlascloud",
                 "huggingface",
             ):
                 yield from process_choice_delta_stream(
