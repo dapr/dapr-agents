@@ -75,6 +75,7 @@ class ConversationDaprStateMemory(MemoryBase):
         self,
         message: Union[Dict[str, Any], BaseMessage],
         workflow_instance_id: str,
+        ttl_in_seconds: Optional[int] = None,
     ) -> None:
         """
         Adds a single message to the memory and saves it to the Dapr state store.
@@ -111,11 +112,14 @@ class ConversationDaprStateMemory(MemoryBase):
                     etag = None
 
                 existing.append(message)
+                save_metadata: Dict[str, str] = {"contentType": "application/json"}
+                if ttl_in_seconds is not None and ttl_in_seconds > 0:
+                    save_metadata["ttlInSeconds"] = str(ttl_in_seconds)
                 # Save with etag - will fail if someone else modified it
                 self.dapr_store.save_state(
                     key,
                     json.dumps(existing),
-                    state_metadata={"contentType": "application/json"},
+                    state_metadata=save_metadata,
                     etag=etag,
                 )
 
@@ -142,6 +146,7 @@ class ConversationDaprStateMemory(MemoryBase):
         self,
         messages: List[Union[Dict[str, Any], BaseMessage]],
         workflow_instance_id: str,
+        ttl_in_seconds: Optional[int] = None,
     ) -> None:
         """
         Adds multiple messages to the memory and saves each one to the Dapr state store.
@@ -149,12 +154,15 @@ class ConversationDaprStateMemory(MemoryBase):
         Args:
             messages: A list of messages to add to the memory.
             workflow_instance_id: Workflow instance id for these messages.
+            ttl_in_seconds: Optional state-store TTL in seconds.
         """
         logger.info(
             f"Adding {len(messages)} messages to workflow instance {workflow_instance_id}"
         )
         for message in messages:
-            self.add_message(message, workflow_instance_id)
+            self.add_message(
+                message, workflow_instance_id, ttl_in_seconds=ttl_in_seconds
+            )
 
     def add_interaction(
         self,

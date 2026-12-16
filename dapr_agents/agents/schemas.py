@@ -166,6 +166,13 @@ class AgentTaskResponse(BaseMessage):
     workflow_instance_id: Optional[str] = Field(
         default=None, description="Dapr workflow instance id from source if available"
     )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional caller-supplied conversation ID used to continue a "
+            "multi-turn conversation across workflow runs."
+        ),
+    )
 
 
 class TriggerAction(BaseModel):
@@ -179,6 +186,13 @@ class TriggerAction(BaseModel):
     )
     workflow_instance_id: Optional[str] = Field(
         default=None, description="Dapr workflow instance id from source if available"
+    )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional caller-supplied conversation ID used to continue a "
+            "multi-turn conversation across workflow runs."
+        ),
     )
     caller_headers: Optional[Dict[str, str]] = Field(
         default=None,
