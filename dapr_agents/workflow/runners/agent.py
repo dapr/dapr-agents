@@ -218,9 +218,7 @@ class AgentRunner(WorkflowRunner):
                             existing_id, fetch_payloads=False
                         )
                         status_name = (
-                            getattr(
-                                getattr(state, "runtime_status", None), "name", ""
-                            )
+                            getattr(getattr(state, "runtime_status", None), "name", "")
                             or ""
                         ).upper()
                         still_active = status_name in {"RUNNING", "PENDING"}
