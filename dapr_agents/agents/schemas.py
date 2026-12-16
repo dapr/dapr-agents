@@ -168,9 +168,15 @@ class AgentTaskResponse(BaseMessage):
     )
     conversation_id: Optional[str] = Field(
         default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._-]+$",
         description=(
             "Optional caller-supplied conversation ID used to continue a "
-            "multi-turn conversation across workflow runs."
+            "multi-turn conversation across workflow runs. Must be 1-128 "
+            "characters matching [A-Za-z0-9._-]+. Treated as an opaque "
+            "state-store key (not a secret); callers/gateways are responsible "
+            "for tenant/caller authorization if isolation is required."
         ),
     )
 
@@ -189,9 +195,15 @@ class TriggerAction(BaseModel):
     )
     conversation_id: Optional[str] = Field(
         default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._-]+$",
         description=(
             "Optional caller-supplied conversation ID used to continue a "
-            "multi-turn conversation across workflow runs."
+            "multi-turn conversation across workflow runs. Must be 1-128 "
+            "characters matching [A-Za-z0-9._-]+. Treated as an opaque "
+            "state-store key (not a secret); callers/gateways are responsible "
+            "for tenant/caller authorization if isolation is required."
         ),
     )
     caller_headers: Optional[Dict[str, str]] = Field(

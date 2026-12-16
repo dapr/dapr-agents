@@ -120,8 +120,9 @@ def _drive_workflow(
     *,
     instance_id: str,
     patched_conv_id: bool = True,
+    legacy: bool = False,
 ) -> dict[str, Any]:
-    """Synchronously step ``agent_workflow`` through its activities."""
+    """Synchronously step ``agent_workflow`` (or legacy) through its activities."""
     ctx = Mock()
     ctx.instance_id = instance_id
     ctx.current_utc_datetime = datetime(2026, 12, 17, 1, 0, 0, tzinfo=UTC)
@@ -142,7 +143,11 @@ def _drive_workflow(
 
     ctx.call_activity.side_effect = _call_activity
 
-    gen = agent.agent_workflow(ctx, message)
+    gen = (
+        agent._agent_workflow_legacy(ctx, message)
+        if legacy
+        else agent.agent_workflow(ctx, message)
+    )
     result = None
     try:
         yielded = next(gen)
@@ -381,3 +386,152 @@ class TestConcurrentConversationGuard:
                 json={"task": "third", "conversation_id": "http-conv"},
             )
             assert resp3.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_run_stream_rejects_concurrent_run_and_releases_slot_on_exit(self):
+        agent = _make_agent()
+        runner = AgentRunner()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _FakeConsumer:
+            def __init__(self):
+                self._yielded = False
+
+            async def astart(self):
+                started.set()
+
+            async def aclose(self):
+                return None
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self._yielded:
+                    raise StopAsyncIteration
+                await release.wait()
+                self._yielded = True
+                return "chunk-1"
+
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            patch.object(
+                runner, "_resolve_default_listener", return_value={"type": "in_process"}
+            ),
+            patch.object(
+                runner,
+                "_build_stream_consumer",
+                side_effect=lambda **_kw: _FakeConsumer(),
+            ),
+            patch.object(runner, "run_workflow_async", return_value="wf-stream-1"),
+        ):
+
+            async def consume():
+                chunks = []
+                async for item in runner.run_stream(
+                    agent, {"task": "one", "conversation_id": "stream-conv"}
+                ):
+                    chunks.append(item)
+                return chunks
+
+            task1 = asyncio.create_task(consume())
+            await started.wait()
+
+            with pytest.raises(ConversationConflictError):
+                async for _ in runner.run_stream(
+                    agent, {"task": "two", "conversation_id": "stream-conv"}
+                ):
+                    pass
+
+            release.set()
+            assert await task1 == ["chunk-1"]
+
+            # Slot is released after the stream finishes, so a new run succeeds.
+            chunks_after = await consume()
+            assert chunks_after == ["chunk-1"]
+
+    @pytest.mark.asyncio
+    async def test_suspended_detached_workflow_blocks_concurrent_run(self):
+        agent = _make_agent()
+        wf_client = Mock()
+        wf_client.get_workflow_state.return_value = SimpleNamespace(
+            runtime_status=SimpleNamespace(name="SUSPENDED")
+        )
+        runner = AgentRunner(wf_client=wf_client)
+
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            patch.object(runner, "run_workflow_async", return_value="wf-susp-1"),
+        ):
+            await runner.run(
+                agent, {"task": "first", "conversation_id": "susp-conv"}, wait=False
+            )
+            with pytest.raises(ConversationConflictError):
+                await runner.run(
+                    agent, {"task": "second", "conversation_id": "susp-conv"}
+                )
+
+    @pytest.mark.asyncio
+    async def test_workflow_state_lookup_error_fails_closed(self, caplog):
+        agent = _make_agent()
+        wf_client = Mock()
+        wf_client.get_workflow_state.side_effect = RuntimeError("sidecar unavailable")
+        runner = AgentRunner(wf_client=wf_client)
+
+        with (
+            patch.object(runner, "_attach_agent"),
+            patch.object(runner, "discover_entry", return_value=agent.agent_workflow),
+            patch.object(runner, "run_workflow_async", return_value="wf-err-1"),
+        ):
+            await runner.run(
+                agent, {"task": "first", "conversation_id": "err-conv"}, wait=False
+            )
+            with (
+                caplog.at_level("WARNING"),
+                pytest.raises(ConversationConflictError),
+            ):
+                await runner.run(
+                    agent, {"task": "second", "conversation_id": "err-conv"}
+                )
+            assert any("err-conv" in rec.message for rec in caplog.records)
+
+
+class TestValidationAndLegacyBehavior:
+    def test_trigger_action_conversation_id_validation(self):
+        from pydantic import ValidationError
+
+        ok = TriggerAction(task="hi", conversation_id="conv_123-abc.xyz")
+        assert ok.conversation_id == "conv_123-abc.xyz"
+
+        for bad in ("", "a" * 129, "bad/id", "has space", "conv:1"):
+            with pytest.raises(ValidationError):
+                TriggerAction(task="hi", conversation_id=bad)
+
+    def test_legacy_workflow_completes_without_conversation_id_error(self):
+        agent = _make_agent()
+        result = _drive_workflow(
+            agent, {"task": "hello"}, instance_id="wf-legacy", legacy=True
+        )
+        assert result["content"] == "Paris reply"
+
+    def test_conversation_id_warns_when_ignored_on_orchestrator(self, caplog):
+        agent = _make_agent()
+        agent._orchestration_strategy = Mock()
+        ctx = Mock()
+        ctx.instance_id = "wf-orch"
+        ctx.current_utc_datetime = datetime(2026, 12, 17, 1, 0, 0, tzinfo=UTC)
+        ctx.is_patched.return_value = True
+        gen = agent.agent_workflow(
+            ctx, {"task": "hello", "conversation_id": "ignored-conv"}
+        )
+
+        with caplog.at_level("WARNING"):
+            # Advance to the first yield to trigger the pre-try warning check.
+            try:
+                next(gen)
+            except StopIteration:
+                pass
+        assert any("ignored-conv" in rec.message for rec in caplog.records)

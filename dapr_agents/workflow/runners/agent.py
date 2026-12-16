@@ -198,37 +198,70 @@ class AgentRunner(WorkflowRunner):
                 return conv_id
         return None
 
-    def _acquire_conversation_slot(
+    async def _acquire_conversation_slot(
         self,
         agent: DurableAgent,
         payload: Optional[Union[str, Dict[str, Any]]],
         detached_instance_id: Optional[str] = None,
     ) -> Optional[tuple[str, str]]:
+        """Guard against concurrent runs on the same ``conversation_id`` in this runner process.
+
+        Note: ``self._active_conversations`` is best-effort within a single
+        ``AgentRunner`` process; multi-replica deployments require an external
+        coordination layer if strict cross-process exclusivity is needed.
+        """
         conv_id = self._extract_conversation_id(payload)
         if not conv_id:
             return None
         key = (agent.name, conv_id)
         with self._lock:
+            if key not in self._active_conversations:
+                self._active_conversations[key] = detached_instance_id
+                return key
+            existing_id = self._active_conversations[key]
+            if existing_id is None:
+                raise ConversationConflictError(
+                    f"Conversation '{conv_id}' already has an active run "
+                    f"for agent '{agent.name}'."
+                )
+
+        # Query workflow state outside self._lock so we don't block the event
+        # loop or other lock holders during the sidecar round trip.
+        still_active = False
+        if self._wf_client is not None:
+            try:
+                state = await asyncio.to_thread(
+                    self._wf_client.get_workflow_state,
+                    existing_id,
+                    fetch_payloads=False,
+                )
+                status_name = (
+                    getattr(getattr(state, "runtime_status", None), "name", "") or ""
+                ).upper()
+                still_active = status_name in {"RUNNING", "PENDING", "SUSPENDED"}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to check workflow state for conversation '%s' "
+                    "(instance '%s'): %s",
+                    conv_id,
+                    existing_id,
+                    exc,
+                )
+                raise ConversationConflictError(
+                    f"Conversation '{conv_id}' state could not be verified "
+                    f"for agent '{agent.name}'."
+                ) from exc
+
+        with self._lock:
             if key in self._active_conversations:
-                existing_id = self._active_conversations[key]
-                still_active = existing_id is None
-                if existing_id is not None and self._wf_client is not None:
-                    try:
-                        state = self._wf_client.get_workflow_state(
-                            existing_id, fetch_payloads=False
-                        )
-                        status_name = (
-                            getattr(getattr(state, "runtime_status", None), "name", "")
-                            or ""
-                        ).upper()
-                        still_active = status_name in {"RUNNING", "PENDING"}
-                    except Exception:  # noqa: BLE001
-                        still_active = False
-                if still_active:
+                current_id = self._active_conversations[key]
+                if current_id != existing_id or still_active:
                     raise ConversationConflictError(
                         f"Conversation '{conv_id}' already has an active run "
                         f"for agent '{agent.name}'."
                     )
+                # Prune the terminal detached entry before claiming the new slot.
+                self._active_conversations.pop(key, None)
             self._active_conversations[key] = detached_instance_id
         return key
 
@@ -307,7 +340,7 @@ class AgentRunner(WorkflowRunner):
         logger.debug("[%s] Discovered workflow entry: %s", self._name, entry.__name__)
 
         if wait:
-            conv_key = self._acquire_conversation_slot(agent, payload)
+            conv_key = await self._acquire_conversation_slot(agent, payload)
             try:
                 return await self.run_workflow_async(
                     entry,
@@ -322,7 +355,7 @@ class AgentRunner(WorkflowRunner):
                 self._release_conversation_slot(conv_key)
 
         chosen_id = instance_id or uuid.uuid4().hex
-        conv_key = self._acquire_conversation_slot(
+        conv_key = await self._acquire_conversation_slot(
             agent, payload, detached_instance_id=chosen_id
         )
         try:
@@ -415,7 +448,7 @@ class AgentRunner(WorkflowRunner):
         # in-process registry entries) BEFORE scheduling the workflow. A
         # fast activity would otherwise emit ``START`` before the pubsub
         # subscription is live, and the first chunk would be lost.
-        conv_key = self._acquire_conversation_slot(agent, payload_dict)
+        conv_key = await self._acquire_conversation_slot(agent, payload_dict)
         try:
             try:
                 await consumer.astart()

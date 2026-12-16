@@ -712,6 +712,13 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         turn = 0
         _workflow_exc: Optional[Exception] = None
         conversation_id = message.get("conversation_id")
+        if conversation_id and (
+            self._orchestration_strategy or self.executor is not None
+        ):
+            logger.warning(
+                f"Agent {self.name} received conversation_id={conversation_id!r}, "
+                "which is ignored for orchestrator/executor agents."
+            )
         use_conversation_id = (
             bool(conversation_id)
             and self.memory is not None
@@ -1974,25 +1981,6 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             logger.exception(f"Agent {self.name} workflow failed: {exc}")
             _workflow_exc = exc
             final_message = {"role": "assistant", "content": f"Error: {str(exc)}"}
-
-        if use_conversation_id and _workflow_exc is None and final_message:
-            turn_messages: List[Dict[str, Any]] = []
-            if task:
-                turn_messages.append({"role": "user", "content": task})
-            turn_messages.append(
-                {
-                    "role": final_message.get("role", "assistant"),
-                    "content": final_message.get("content") or "",
-                }
-            )
-            yield ctx.call_activity(
-                self._activity_name(self.save_conversation),
-                input={
-                    "conversation_id": conversation_id,
-                    "messages": turn_messages,
-                },
-                retry_policy=self._retry_policy,
-            )
 
         # Orchestrators broadcast the final message to the team for context sharing.
         # Non-orchestrators with broadcast_topic_name are subscribers only.
@@ -6247,7 +6235,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         messages: List[Dict[str, Any]],
         max_chars: Optional[int],
     ) -> List[Dict[str, Any]]:
-        """Keep the most recent messages whose combined content fits within ``max_chars``."""
+        """Keep the most recent messages within ``max_chars``, always retaining at least the latest message."""
         if max_chars is None or max_chars <= 0:
             return messages
         kept: List[Dict[str, Any]] = []
@@ -6257,8 +6245,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             if kept and total + content_len > max_chars:
                 break
             if not kept and content_len > max_chars:
-                # Always keep at least the latest turn's message if it alone exceeds budget,
-                # or skip if even a single message shouldn't exceed — keeping latest avoids empty surprise.
+                # Always keep at least the latest message even if it alone exceeds max_chars.
                 kept.append(msg)
                 break
             kept.append(msg)
