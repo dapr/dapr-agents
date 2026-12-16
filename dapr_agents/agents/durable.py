@@ -400,7 +400,11 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 auto-discovery, agents as tools) and executor runs are not
                 covered. Propagation sends the run's start event with each
                 tool call, so leave this unset unless a tool needs it. Header
-                values are never logged.
+                values are never logged. Needs Dapr runtime 1.18 or later:
+                1.18 sidecars that predate ``START_EVENT_ONLY`` send the run's
+                own history instead, which also holds the start event, while
+                older sidecars propagate nothing, so tool calls go out without
+                headers and a warning is logged.
         """
         # Mark orchestrators to filtered out when other orchestrators query for available agents
         if execution and execution.orchestration_mode:
@@ -1346,8 +1350,10 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 retry_policy=self._retry_policy,
             )
         # Only the start event: the run's full history grows with every turn
-        # and can exceed the gRPC message limit. An engine without this scope
-        # falls back to OWN_HISTORY, which also carries the start event.
+        # and can exceed the gRPC message limit. A 1.18 engine without this
+        # scope builds the caller's own chunk for any scope other than NONE
+        # (durabletask-go AssembleProtoPropagatedHistory), i.e. OWN_HISTORY,
+        # which also carries the start event.
         return ctx.call_activity(
             self._activity_name(self.run_tool),
             input=activity_input,
