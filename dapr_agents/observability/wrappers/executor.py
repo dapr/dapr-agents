@@ -33,7 +33,10 @@ from dapr_agents.agents.executors.observer import ExecutorRunInfo, ExecutorRunOb
 
 from ..constants import (
     AGENT,
+    GEN_AI_AGENT_DESCRIPTION,
+    GEN_AI_AGENT_INVOCATION_ROOT,
     GEN_AI_AGENT_NAME,
+    GEN_AI_CONVERSATION_ID,
     GEN_AI_OPERATION_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_RESPONSE_MODEL,
@@ -59,6 +62,7 @@ from ..constants import (
     safe_json_dumps,
     trace_api,
 )
+from ..utils import agent_invocation_scope, is_root_agent_invocation
 
 SESSION_ID = "session.id"
 _EXECUTOR_ERROR = "executor_error"
@@ -118,18 +122,31 @@ class TracingExecutorObserver(ExecutorRunObserver):
         }
         if info.session_id:
             attributes[SESSION_ID] = info.session_id
+            attributes[GEN_AI_CONVERSATION_ID] = info.session_id
+        if info.description:
+            attributes[GEN_AI_AGENT_DESCRIPTION] = info.description
+        if is_root_agent_invocation():
+            attributes[GEN_AI_AGENT_INVOCATION_ROOT] = True
         if info.model:
             attributes[GEN_AI_REQUEST_MODEL] = info.model
         self._span = tracer.start_span(
             f"invoke_agent {info.agent_name}", attributes=attributes
         )
+        # Mark the run as an invocation so agents started from its tools see
+        # themselves as nested; released in finish().
+        self._scope: Optional[Any] = agent_invocation_scope()
+        self._scope.__enter__()
         self._span_context = trace_api.set_span_in_context(self._span)
+        # Make the span current so spans started during the run (a nested
+        # agent invocation, for one) are parented to it; detached in finish().
+        self._token: Optional[Any] = context_api.attach(self._span_context)
         self._tool_spans: Dict[str, Any] = {}
         self._error: Optional[str] = None
 
     def on_event(self, event: AgentEvent) -> None:
         if event.session_id:
             self._span.set_attribute(SESSION_ID, event.session_id)
+            self._span.set_attribute(GEN_AI_CONVERSATION_ID, event.session_id)
         content = event.content if isinstance(event.content, Mapping) else {}
         match event.type:
             case ev.EVENT_TOOL_CALL:
@@ -189,6 +206,12 @@ class TracingExecutorObserver(ExecutorRunObserver):
         span.end()
 
     def finish(self, error: Optional[BaseException] = None) -> None:
+        token, self._token = self._token, None
+        if token is not None:
+            context_api.detach(token)
+        scope, self._scope = self._scope, None
+        if scope is not None:
+            scope.__exit__(None, None, None)
         # Calls still open were deferred for approval or cut off by a failure.
         for span in self._tool_spans.values():
             span.set_attribute("tool.completed", False)

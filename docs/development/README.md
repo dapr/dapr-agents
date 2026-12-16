@@ -73,7 +73,7 @@ uv pip install -e "../python-sdk[fastapi,workflow]"
 
 You can also update `pyproject.toml` file to point to your local repo instead. For example, instead of:
 ```
-"dapr[fastapi,workflow]>=1.19.0rc4,<1.20.0",
+"dapr[fastapi,workflow]>=1.19.1,<1.20.0",
 ```
 You can use:
 ```
