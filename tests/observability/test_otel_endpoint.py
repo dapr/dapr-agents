@@ -44,9 +44,11 @@ def test_endpoint_validator_rejects_https_in_any_case(otel):
         otel._endpoint_validator("https://collector:4318", "traces")
     with pytest.raises(NotImplementedError):
         otel._endpoint_validator("HTTPS://collector:4318", "traces")
+    with pytest.raises(NotImplementedError):
+        otel._endpoint_validator("https://", "traces")
 
 
-@pytest.mark.parametrize("endpoint", ["", "/", "//"])
+@pytest.mark.parametrize("endpoint", ["", "/", "//", "http://", "HTTP:///"])
 def test_endpoint_validator_requires_an_endpoint(otel, endpoint):
     with pytest.raises(ValueError):
         otel._endpoint_validator(endpoint, "traces")

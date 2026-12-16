@@ -138,19 +138,22 @@ class DaprAgentsOtel:
         Validates the endpoint and method.
         """
 
-        # A trailing slash (e.g. OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318/)
-        # must not turn the signal path into "//v1/<type>". Strip before the
-        # empty check so an endpoint of only "/" is rejected too.
-        endpoint = endpoint.rstrip("/")
-        if not endpoint:
-            raise ValueError(
-                "OTLP endpoint must be set either in the environment variable OTEL_EXPORTER_OTLP_ENDPOINT or in the constructor."
-            )
+        # Check the scheme on the raw input: stripping first would turn
+        # "https://" into "https:", which no longer looks like HTTPS.
         if endpoint.lower().startswith("https://"):
             raise NotImplementedError(
                 "OTLP over HTTPS is not supported. Please use HTTP."
             )
+        # An endpoint with nothing after the scheme ("", "/", "http://") is empty.
+        host = endpoint.split("://", 1)[-1]
+        if not host.strip("/"):
+            raise ValueError(
+                "OTLP endpoint must be set either in the environment variable OTEL_EXPORTER_OTLP_ENDPOINT or in the constructor."
+            )
 
+        # A trailing slash (e.g. OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318/)
+        # must not turn the signal path into "//v1/<type>".
+        endpoint = endpoint.rstrip("/")
         endpoint = (
             endpoint
             if endpoint.endswith(f"/v1/{telemetry_type}")
