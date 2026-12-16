@@ -44,6 +44,7 @@ workflow of the earlier attempt (their instance ids are deterministic).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Any, Dict, Optional
@@ -419,6 +420,7 @@ class DurableExecutorMixin:
             observer.finish(exc)
             raise
         failure: Optional[BaseException] = None
+        cancelled: Optional[BaseException] = None
         try:
             async for event in stream:
                 if recorder.handle(event):
@@ -426,6 +428,10 @@ class DurableExecutorMixin:
             if recorder.terminal_error is not None:
                 failure = AgentError(recorder.terminal_error)
             return recorder.result()
+        except asyncio.CancelledError as exc:
+            # Not an ``Exception``: record it so the span is not marked OK.
+            cancelled = exc
+            raise
         except AgentError as exc:
             failure = exc
             raise
@@ -440,10 +446,15 @@ class DurableExecutorMixin:
                 if failure is not None:
                     recorder.fail(failure)
             finally:
-                observer.finish(failure)
-                if emitter is not None:
-                    emitter.close()
-                await stream.aclose()
+                # Close the stream first: its cleanup may reset contexts it
+                # set, and the observer's span context and invocation marker
+                # must be released after that, in reverse order of attach.
+                try:
+                    await stream.aclose()
+                finally:
+                    observer.finish(failure if failure is not None else cancelled)
+                    if emitter is not None:
+                        emitter.close()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -502,6 +513,7 @@ class DurableExecutorMixin:
             observer.finish(exc)
             raise
         failure: Optional[BaseException] = None
+        cancelled: Optional[BaseException] = None
         state_conflict = False
         try:
             async for event in stream:
@@ -519,6 +531,10 @@ class DurableExecutorMixin:
             failure = exc
             state_conflict = True
             raise
+        except asyncio.CancelledError as exc:
+            # Not an ``Exception``: record it so the span is not marked OK.
+            cancelled = exc
+            raise
         except AgentError as exc:
             failure = exc
             raise
@@ -535,10 +551,15 @@ class DurableExecutorMixin:
                 if not state_conflict:
                     recorder.flush()
             finally:
-                observer.finish(failure)
-                if emitter is not None:
-                    emitter.close()
-                await stream.aclose()
+                # Close the stream first: its cleanup may reset contexts it
+                # set, and the observer's span context and invocation marker
+                # must be released after that, in reverse order of attach.
+                try:
+                    await stream.aclose()
+                finally:
+                    observer.finish(failure if failure is not None else cancelled)
+                    if emitter is not None:
+                        emitter.close()
 
     def _record_executor_task(
         self, instance_id: str, task: Optional[str], source: Optional[str], entry: Any

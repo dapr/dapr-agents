@@ -137,6 +137,9 @@ class TracingExecutorObserver(ExecutorRunObserver):
         self._scope: Optional[Any] = agent_invocation_scope()
         self._scope.__enter__()
         self._span_context = trace_api.set_span_in_context(self._span)
+        # Make the span current so spans started during the run (a nested
+        # agent invocation, for one) are parented to it; detached in finish().
+        self._token: Optional[Any] = context_api.attach(self._span_context)
         self._tool_spans: Dict[str, Any] = {}
         self._error: Optional[str] = None
 
@@ -203,6 +206,9 @@ class TracingExecutorObserver(ExecutorRunObserver):
         span.end()
 
     def finish(self, error: Optional[BaseException] = None) -> None:
+        token, self._token = self._token, None
+        if token is not None:
+            context_api.detach(token)
         scope, self._scope = self._scope, None
         if scope is not None:
             scope.__exit__(None, None, None)

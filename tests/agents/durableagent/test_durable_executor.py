@@ -821,28 +821,63 @@ class TestConsumeExecutor:
         assert "partial" in assistant_contents
 
 
+def _unpatched_consumers():
+    """The mixin's own consumers, bypassing the autouse legacy patch."""
+    from dapr_agents.agents.durable_executor import DurableExecutorMixin
+
+    return {
+        "new": DurableExecutorMixin._consume_executor,
+        "legacy": DurableExecutorMixin._consume_executor_legacy,
+    }
+
+
+class _FailingStream:
+    """Yields one event, then raises; records whether it was closed."""
+
+    def __init__(self, event: AgentEvent, error: BaseException) -> None:
+        self._event = event
+        self._error = error
+        self._yielded = False
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._yielded:
+            self._yielded = True
+            return self._event
+        raise self._error
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _StreamExecutor(AgentExecutorBase):
+    def __init__(self, stream: Any = None, error: Optional[Exception] = None):
+        self._stream = stream
+        self._error = error
+
+    def run(self, prompt, *, session_id=None, context=None):  # type: ignore[override]
+        if self._error is not None:
+            raise self._error
+        return self._stream
+
+    async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        return None
+
+
 class TestExecutorObserverLifecycle:
     """The observer holds a span and the invocation marker until ``finish``."""
 
-    @pytest.mark.parametrize(
-        "consumer", ["_consume_executor", "_consume_executor_legacy"]
-    )
-    def test_observer_finished_when_run_setup_fails(self, consumer):
+    def _run(self, consumer: str, executor: AgentExecutorBase, raises: Any):
         from opentelemetry.sdk.trace import TracerProvider
 
-        from dapr_agents.observability.utils import is_root_agent_invocation
         from dapr_agents.observability.wrappers.executor import (
             TracingExecutorObserver,
         )
 
-        class _FailsToStart(AgentExecutorBase):
-            def run(self, prompt, *, session_id=None, context=None):  # type: ignore[override]
-                raise RuntimeError("cannot start")
-
-            async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
-                return None
-
-        agent = _make_agent(_FailsToStart())
+        agent = _make_agent(executor)
         entry = AgentWorkflowEntry(
             source="test",
             triggering_workflow_instance_id=None,
@@ -857,21 +892,54 @@ class TestExecutorObserverLifecycle:
             observers.append(TracingExecutorObserver(tracer, info))
             return observers[-1]
 
-        assert is_root_agent_invocation() is True
+        method = _unpatched_consumers()[consumer]
         with (
             patch.object(agent, "_executor_observer", side_effect=_observer),
             patch.object(agent, "save_state"),
             patch.object(agent._infra, "get_state", side_effect=lambda wid: entry),
-            pytest.raises(RuntimeError, match="cannot start"),
         ):
-            asyncio.run(
-                getattr(agent, consumer)({"task": "hi", "instance_id": "inst-1"})
-            )
-
+            with pytest.raises(raises):
+                asyncio.run(method(agent, {"task": "hi", "instance_id": "inst-1"}))
         assert len(observers) == 1
-        assert observers[0]._span.end_time is not None  # span was ended
-        assert observers[0]._scope is None  # marker released
+        observer = observers[0]
+        assert observer._span.end_time is not None  # span ended
+        assert observer._scope is None  # marker released
+        assert observer._token is None  # span context detached
+        return observer
+
+    @pytest.mark.parametrize("consumer", ["new", "legacy"])
+    def test_observer_finished_when_run_setup_fails(self, consumer):
+        from dapr_agents.observability.utils import is_root_agent_invocation
+
         assert is_root_agent_invocation() is True
+        self._run(
+            consumer,
+            _StreamExecutor(error=RuntimeError("cannot start")),
+            RuntimeError,
+        )
+        assert is_root_agent_invocation() is True
+
+    @pytest.mark.parametrize("consumer", ["new", "legacy"])
+    def test_stream_closed_and_observer_finished_when_iteration_fails(self, consumer):
+        from dapr_agents.observability.utils import is_root_agent_invocation
+
+        partial = AgentEvent(type="message", content={"content": "partial"})
+        stream = _FailingStream(partial, RuntimeError("stream failed"))
+        self._run(consumer, _StreamExecutor(stream=stream), AgentError)
+        assert stream.closed is True
+        assert is_root_agent_invocation() is True
+
+    @pytest.mark.parametrize("consumer", ["new", "legacy"])
+    def test_cancelled_run_is_not_marked_ok(self, consumer):
+        from opentelemetry.trace import StatusCode
+
+        partial = AgentEvent(type="message", content={"content": "partial"})
+        stream = _FailingStream(partial, asyncio.CancelledError())
+        observer = self._run(
+            consumer, _StreamExecutor(stream=stream), asyncio.CancelledError
+        )
+        assert stream.closed is True
+        assert observer._span.status.status_code == StatusCode.ERROR
 
 
 class TestRunExecutorActivity:
