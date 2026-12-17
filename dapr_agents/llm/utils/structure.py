@@ -321,6 +321,7 @@ class StructureHandler:
                 "iflytek",
                 "atlascloud",
                 "atlara",
+                "hopscotch",
                 "anthropic",
                 "claude",
             ):

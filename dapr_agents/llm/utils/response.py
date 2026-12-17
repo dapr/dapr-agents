@@ -98,6 +98,7 @@ class ResponseHandler:
                 "iflytek",
                 "atlascloud",
                 "atlara",
+                "hopscotch",
             ):
                 from dapr_agents.llm.openai.utils import process_openai_chat_response
 

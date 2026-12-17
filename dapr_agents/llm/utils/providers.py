@@ -30,6 +30,7 @@ PROVIDERS_WITH_STREAMING = (
     "iflytek",
     "atlascloud",
     "atlara",
+    "hopscotch",
 )
 
 #: OpenAI-compatible providers that honor ``stream_options={"include_usage": True}``

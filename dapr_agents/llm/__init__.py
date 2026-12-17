@@ -18,6 +18,7 @@ from .atlara.chat import AtlaraChatClient
 from .atlascloud.chat import AtlasCloudChatClient
 from .dapr import DaprChatClient
 from .elevenlabs import ElevenLabsSpeechClient
+from .hopscotch.chat import HopscotchChatClient
 from .huggingface.chat import HFHubChatClient
 from .iflytek.chat import IFlytekChatClient
 from .mistral.chat import MistralChatClient
@@ -41,6 +42,7 @@ __all__ = [
     "AnthropicChatClient",
     "AtlaraChatClient",
     "AtlasCloudChatClient",
+    "HopscotchChatClient",
     "LiteLLMChatClient",
 ]
 
