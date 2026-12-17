@@ -525,6 +525,7 @@ class StructureHandler:
         - Prevents the use of `anyOf` at the root level of an array.
         - Rewrites `oneOf` (emitted by Pydantic for discriminated unions) as `anyOf`
           and drops its `discriminator`, whose mapping points into `$defs`.
+          Raises ValueError if `oneOf` and `anyOf` appear at the same level.
 
         Args:
             schema (Dict[str, Any]): The JSON schema dictionary to process.
@@ -540,7 +541,13 @@ class StructureHandler:
         # already mutually exclusive through their literal tag, so `anyOf` keeps
         # the meaning. The discriminator mapping refers to `$defs`, which are
         # inlined and removed below, so it is dropped too.
-        if isinstance(schema.get("oneOf"), list) and "anyOf" not in schema:
+        if isinstance(schema.get("oneOf"), list):
+            if "anyOf" in schema:
+                # Both must hold, which a single strict `anyOf` can't express.
+                raise ValueError(
+                    "Strict JSON schema does not support 'oneOf' and 'anyOf' "
+                    f"at the same level: {schema}"
+                )
             schema["anyOf"] = schema.pop("oneOf")
             schema.pop("discriminator", None)
 

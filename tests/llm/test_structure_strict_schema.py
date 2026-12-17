@@ -16,6 +16,7 @@
 import json
 from typing import Annotated, List, Literal, Optional, Union
 
+import pytest
 from pydantic import BaseModel, Field
 
 from dapr_agents.llm.utils.structure import StructureHandler
@@ -93,3 +94,12 @@ class TestEnforceStrictJsonSchemaDiscriminatedUnion:
         schema = StructureHandler.enforce_strict_json_schema(_Plain.model_json_schema())
 
         _assert_strict_variants(schema["properties"]["value"]["anyOf"])
+
+    def test_one_of_next_to_any_of_raises(self):
+        schema = {
+            "oneOf": [{"type": "string"}, {"type": "integer"}],
+            "anyOf": [{"type": "integer"}, {"type": "null"}],
+        }
+
+        with pytest.raises(ValueError, match="'oneOf' and 'anyOf'"):
+            StructureHandler.enforce_strict_json_schema(schema)
