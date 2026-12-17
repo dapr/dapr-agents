@@ -100,3 +100,158 @@ You are a helpful assistant.
     assert client.prompty is not None
     assert client.prompty.model.parameters.temperature == 0.5
     assert client.prompty.model.parameters.max_tokens == 100
+
+
+def _text_completion(content="ok", model="z-ai/glm-5.3"):
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage
+    from openai.types.chat.chat_completion import Choice
+
+    return ChatCompletion(
+        id="test-hopscotch-id",
+        object="chat.completion",
+        created=0,
+        model=model,
+        choices=[
+            Choice(
+                index=0,
+                finish_reason="stop",
+                message=ChatCompletionMessage(role="assistant", content=content),
+            )
+        ],
+    )
+
+
+PROMPTY_SPEC = """---
+name: Hopscotch spec
+model:
+  api: chat
+  configuration:
+    type: hopscotch
+    name: moonshot-kimi/kimi-k3.1-pro
+    base_url: https://api.hopscotchlabs.ai/v1
+    api_key: dummy_key
+  parameters:
+    temperature: 0.5
+    max_tokens: 100
+---
+system:
+You are a helpful assistant.
+"""
+
+
+@patch("dapr_agents.llm.hopscotch.client.OpenAI")
+def test_hopscotch_prompty_parameters_reach_the_request(mock_openai_class):
+    """Prompty model and parameters are sent unless overridden."""
+    mock_instance = MagicMock()
+    mock_openai_class.return_value = mock_instance
+    mock_instance.chat.completions.create.return_value = _text_completion()
+
+    client = HopscotchChatClient.from_prompty(PROMPTY_SPEC)
+    client.generate("hi")
+    sent = mock_instance.chat.completions.create.call_args.kwargs
+    assert sent["model"] == "moonshot-kimi/kimi-k3.1-pro"
+    assert sent["max_tokens"] == 100
+    assert sent["temperature"] == 0.5
+
+    client.generate("hi", model="z-ai/glm-5.3", max_tokens=300)
+    sent = mock_instance.chat.completions.create.call_args.kwargs
+    assert sent["model"] == "z-ai/glm-5.3"
+    assert sent["max_tokens"] == 300
+
+
+@patch("dapr_agents.llm.hopscotch.client.OpenAI")
+def test_hopscotch_prompty_without_name_keeps_default_model(mock_openai_class):
+    """A Prompty spec without a model name falls back to the client default."""
+    mock_instance = MagicMock()
+    mock_openai_class.return_value = mock_instance
+    mock_instance.chat.completions.create.return_value = _text_completion()
+
+    spec = PROMPTY_SPEC.replace("    name: moonshot-kimi/kimi-k3.1-pro\n", "")
+    client = HopscotchChatClient.from_prompty(spec)
+    assert client.model == "z-ai/glm-5.3"
+    client.generate("hi")
+    assert (
+        mock_instance.chat.completions.create.call_args.kwargs["model"]
+        == "z-ai/glm-5.3"
+    )
+
+
+def test_hopscotch_rejects_empty_api_key():
+    """An empty HOPSCOTCH_API_KEY raises the missing-key error."""
+    with patch.dict(os.environ, {"HOPSCOTCH_API_KEY": ""}, clear=True):
+        with pytest.raises(ValueError, match="API key is required"):
+            HopscotchChatClient()
+
+
+@patch("dapr_agents.llm.hopscotch.client.OpenAI")
+def test_hopscotch_generate_sends_tools(mock_openai_class):
+    """Tools passed to generate() reach the request in OpenAI tool format."""
+    from dapr_agents.tool import tool
+
+    @tool
+    def get_weather(city: str) -> str:
+        """Get the weather for a city."""
+        return f"Sunny in {city}"
+
+    mock_instance = MagicMock()
+    mock_openai_class.return_value = mock_instance
+    mock_instance.chat.completions.create.return_value = _text_completion()
+
+    client = HopscotchChatClient(api_key="fake-key")
+    client.generate("What is the weather in Paris?", tools=[get_weather])
+    tools = mock_instance.chat.completions.create.call_args.kwargs["tools"]
+    assert tools[0]["type"] == "function"
+    assert tools[0]["function"]["name"] == "get_weather"
+    assert "city" in tools[0]["function"]["parameters"]["properties"]
+
+
+@patch("dapr_agents.llm.hopscotch.client.OpenAI")
+def test_hopscotch_generate_structured_output(mock_openai_class):
+    """response_format returns the validated model from tool_calls."""
+    from pydantic import BaseModel
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage
+    from openai.types.chat.chat_completion import Choice
+    from openai.types.chat.chat_completion_message_tool_call import (
+        ChatCompletionMessageToolCall,
+        Function,
+    )
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    mock_instance = MagicMock()
+    mock_openai_class.return_value = mock_instance
+    mock_instance.chat.completions.create.return_value = ChatCompletion(
+        id="test-hopscotch-id",
+        object="chat.completion",
+        created=0,
+        model="z-ai/glm-5.3",
+        choices=[
+            Choice(
+                index=0,
+                finish_reason="tool_calls",
+                message=ChatCompletionMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        ChatCompletionMessageToolCall(
+                            id="call_1",
+                            type="function",
+                            function=Function(
+                                name="City",
+                                arguments=('{"name": "Ottawa", "country": "Canada"}'),
+                            ),
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+
+    client = HopscotchChatClient(api_key="fake-key")
+    result = client.generate("Capital of Canada?", response_format=City)
+    assert isinstance(result, City)
+    assert result.name == "Ottawa"
+    sent = mock_instance.chat.completions.create.call_args.kwargs
+    assert sent["tools"][0]["function"]["name"] == "City"
