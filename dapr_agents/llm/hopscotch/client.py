@@ -61,10 +61,10 @@ class HopscotchClientBase(LLMClientBase):
         self._provider = "hopscotch"
 
         # Use environment variable if `api_key` is not explicitly provided
-        if self.api_key is None:
+        if not self.api_key:
             self.api_key = os.environ.get("HOPSCOTCH_API_KEY")
 
-        if self.api_key is None:
+        if not self.api_key:
             raise ValueError(
                 "API key is required. Set it explicitly or in the 'HOPSCOTCH_API_KEY' environment variable."
             )

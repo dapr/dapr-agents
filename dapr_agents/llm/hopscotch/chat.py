@@ -104,15 +104,16 @@ class HopscotchChatClient(HopscotchClientBase, ChatClientBase):
         prompt_template = Prompty.to_prompt_template(prompty_instance)
         cfg = prompty_instance.model.configuration
 
-        return cls.model_validate(
-            {
-                "model": cfg.name,
-                "api_key": cfg.api_key,
-                "base_url": cfg.base_url,
-                "prompty": prompty_instance,
-                "prompt_template": prompt_template,
-            }
-        )
+        values: Dict[str, Any] = {
+            "api_key": cfg.api_key,
+            "base_url": cfg.base_url,
+            "prompty": prompty_instance,
+            "prompt_template": prompt_template,
+        }
+        # Keep the client default model when the spec does not name one.
+        if cfg.name:
+            values["model"] = cfg.name
+        return cls.model_validate(values)
 
     def generate(
         self,
@@ -188,9 +189,16 @@ class HopscotchChatClient(HopscotchClientBase, ChatClientBase):
         # 4) Add the stream parameter explicitly to params
         params["stream"] = stream
 
-        # 5) Override model & max_tokens if provided
-        params["model"] = model or self.model
-        params["max_tokens"] = max_tokens or self.max_tokens
+        # 5) Explicit arguments win; otherwise keep any Prompty value and fall
+        #    back to the client defaults.
+        if model is not None:
+            params["model"] = model
+        elif not params.get("model"):
+            params["model"] = self.model
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        elif params.get("max_tokens") is None:
+            params["max_tokens"] = self.max_tokens
 
         # 6) Inject tools / response_format / structured_mode
         params = RequestHandler.process_params(
