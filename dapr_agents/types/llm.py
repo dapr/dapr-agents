@@ -58,6 +58,16 @@ class AtlasCloudClientConfig(BaseModel):
     )
 
 
+class HopscotchClientConfig(BaseModel):
+    base_url: Optional[str] = Field(
+        "https://api.hopscotchlabs.ai/v1",
+        description="Base URL for the Hopscotch OpenAI-compatible API",
+    )
+    api_key: Optional[str] = Field(
+        None, description="API key to authenticate the Hopscotch API"
+    )
+
+
 class MistralClientConfig(BaseModel):
     endpoint: Optional[str] = Field(None, description="Base URL for the Mistral API")
     api_key: Optional[str] = Field(
@@ -285,6 +295,16 @@ class AtlasCloudModelConfig(AtlasCloudClientConfig):
     )
 
 
+class HopscotchModelConfig(HopscotchClientConfig):
+    type: Literal["hopscotch"] = Field(
+        "hopscotch", description="Type of the model, must always be 'hopscotch'"
+    )
+    name: str = Field(
+        default="",
+        description="Pinned provider/model id available through Hopscotch",
+    )
+
+
 class OpenAIParamsBase(BaseModel):
     """
     Common request settings for OpenAI services.
@@ -486,6 +506,25 @@ class AtlasCloudChatCompletionParams(OpenAIParamsBase):
     )
 
 
+class HopscotchChatCompletionParams(OpenAIParamsBase):
+    """
+    Specific settings for the Hopscotch Chat Completion endpoint.
+
+    Hopscotch exposes an OpenAI-compatible Chat Completion API, so these
+    parameters mirror the OpenAI-style request settings.
+    """
+
+    n: Optional[int] = Field(
+        1, ge=1, description="Number of chat completion choices to generate"
+    )
+    tools: Optional[List[Dict[str, Any]]] = Field(
+        None, max_length=64, description="List of tools the model may call"
+    )
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = Field(
+        None, description="Controls which tool is called"
+    )
+
+
 class PromptyModelConfig(BaseModel):
     api: Literal["chat", "completion"] = Field(
         "chat", description="The API to use, either 'chat' or 'completion'"
@@ -497,6 +536,7 @@ class PromptyModelConfig(BaseModel):
         NVIDIAModelConfig,
         IFlytekModelConfig,
         AtlasCloudModelConfig,
+        HopscotchModelConfig,
         MistralModelConfig,
         AnthropicModelConfig,
     ] = Field(..., description="Model configuration settings")
@@ -507,6 +547,7 @@ class PromptyModelConfig(BaseModel):
         NVIDIAChatCompletionParams,
         IFlytekChatCompletionParams,
         AtlasCloudChatCompletionParams,
+        HopscotchChatCompletionParams,
         MistralChatCompletionParams,
         AnthropicChatCompletionParams,
     ] = Field(..., description="Parameters for the model request")
@@ -537,6 +578,8 @@ class PromptyModelConfig(BaseModel):
                 configuration = IFlytekModelConfig(**configuration)
             elif configuration.get("type") == "atlascloud":
                 configuration = AtlasCloudModelConfig(**configuration)
+            elif configuration.get("type") == "hopscotch":
+                configuration = HopscotchModelConfig(**configuration)
             elif configuration.get("type") == "mistral":
                 configuration = MistralModelConfig(**configuration)
             elif configuration.get("type") == "anthropic":
@@ -549,6 +592,7 @@ class PromptyModelConfig(BaseModel):
             | NVIDIAModelConfig
             | IFlytekModelConfig
             | AtlasCloudModelConfig
+            | HopscotchModelConfig
             | MistralModelConfig
             | AnthropicModelConfig,
             configuration,
@@ -568,6 +612,8 @@ class PromptyModelConfig(BaseModel):
                 parameters = IFlytekChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, AtlasCloudModelConfig):
                 parameters = AtlasCloudChatCompletionParams(**parameters)
+            elif configuration and isinstance(configuration, HopscotchModelConfig):
+                parameters = HopscotchChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, MistralModelConfig):
                 parameters = MistralChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, AnthropicModelConfig):
@@ -579,6 +625,7 @@ class PromptyModelConfig(BaseModel):
             | NVIDIAChatCompletionParams
             | IFlytekChatCompletionParams
             | AtlasCloudChatCompletionParams
+            | HopscotchChatCompletionParams
             | MistralChatCompletionParams
             | AnthropicChatCompletionParams,
             parameters,
