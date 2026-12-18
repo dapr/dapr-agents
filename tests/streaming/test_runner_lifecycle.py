@@ -389,6 +389,36 @@ def test_cancelling_first_iteration_during_schedule(
         runner.shutdown(agent)
 
 
+@pytest.mark.asyncio
+async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = _make_agent([], mcp_enabled=False)
+    workflow_client = MagicMock()
+    workflow_client.schedule_new_workflow.return_value = "stream-instance"
+    runner = AgentRunner(wf_client=workflow_client, client_factory=MagicMock)
+    runner.discover_entry = MagicMock(return_value=lambda: None)
+    dapr_client = MagicMock()
+    startup_error = ConnectionError("subscription initialization failed")
+    dapr_client.__enter__.return_value.subscribe.side_effect = startup_error
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda: dapr_client)
+    stream = runner.run_stream(
+        agent,
+        payload={"task": "test"},
+        instance_id="stream-instance",
+        listener={"type": "pubsub", "pubsub_name": "bus", "topic": "stream-topic"},
+    )
+    try:
+        with pytest.raises(RuntimeError, match="stream-topic") as exc_info:
+            await asyncio.wait_for(anext(stream), timeout=5)
+        assert exc_info.value.__cause__ is startup_error
+        workflow_client.schedule_new_workflow.assert_not_called()
+        dapr_client.__exit__.assert_called_once()
+    finally:
+        await stream.aclose()
+        runner.shutdown(agent)
+
+
 def test_run_stream_propagates_mcp_failure_before_hosting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

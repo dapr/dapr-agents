@@ -183,7 +183,8 @@ class PubSubStreamConsumer:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_queue: Optional[asyncio.Queue[Optional[AgentStreamChunk]]] = None
         self._stop_event = threading.Event()
-        self._subscription_ready = threading.Event()
+        self._startup_complete = threading.Event()
+        self._startup_error: Optional[Exception] = None
         self._thread: Optional[threading.Thread] = None
         self._subscription: Optional[object] = None
         self._started = False
@@ -199,30 +200,32 @@ class PubSubStreamConsumer:
 
         Called by ``AgentRunner.run_stream`` *before* scheduling the workflow
         so fast activities don't emit ``START`` before the consumer can
-        receive it. The background thread signals ``_subscription_ready`` as
-        soon as ``client.subscribe(...)`` returns; we await that signal here.
-        Idempotent — subsequent calls after the subscription is live are
-        no-ops.
+        receive it. The background thread signals when the subscription has
+        opened or startup has failed.
+        Subsequent calls share the same startup result. If the subscription
+        fails to open, raise with the original error as the cause.
         """
-        if self._started:
-            return
-        self._start()
-        # Park off-event-loop so we don't block the caller's loop while the
-        # background thread opens the gRPC subscription.
-        await asyncio.get_running_loop().run_in_executor(
-            None, self._subscription_ready.wait, 30.0
-        )
-        if not self._subscription_ready.is_set():
-            raise RuntimeError(
-                f"PubSubStreamConsumer subscription to {self._topic!r} "
-                "did not become ready within 30s"
-            )
-
-    async def __anext__(self) -> AgentStreamChunk:
         if not self._started:
             self._start()
+        if not self._startup_complete.is_set():
+            # Wait off the event loop while the thread opens the subscription.
+            completed = await asyncio.get_running_loop().run_in_executor(
+                None, self._startup_complete.wait, 30.0
+            )
+            if not completed:
+                raise RuntimeError(
+                    f"PubSubStreamConsumer subscription to {self._topic!r} "
+                    "did not become ready within 30s"
+                )
+        if self._startup_error is not None:
+            raise RuntimeError(
+                f"PubSubStreamConsumer subscription to {self._topic!r} failed to open"
+            ) from self._startup_error
+
+    async def __anext__(self) -> AgentStreamChunk:
         if self._terminated:
             raise StopAsyncIteration
+        await self.astart()
         assert self._async_queue is not None
         item = await self._async_queue.get()
         if item is None:
@@ -260,10 +263,10 @@ class PubSubStreamConsumer:
         self._thread.start()
 
     def _run(self) -> None:
-        # Import locally to avoid pulling Dapr at module import time.
-        from dapr.clients import DaprClient
-
         try:
+            # Import locally to avoid pulling Dapr at module import time.
+            from dapr.clients import DaprClient
+
             with DaprClient() as client:
                 subscription = client.subscribe(
                     pubsub_name=self._pubsub_name,
@@ -275,7 +278,7 @@ class PubSubStreamConsumer:
                 # this AFTER ``subscribe`` returns means callers can rely on
                 # the Dapr gRPC channel having accepted the subscription
                 # before the workflow is scheduled.
-                self._subscription_ready.set()
+                self._startup_complete.set()
                 for msg in subscription:
                     if self._stop_event.is_set():
                         break
@@ -306,16 +309,16 @@ class PubSubStreamConsumer:
                     if _should_terminate(chunk, self._root_instance_id):
                         break
         except Exception as exc:  # noqa: BLE001
+            if not self._startup_complete.is_set():
+                self._startup_error = exc
             logger.exception(
                 "PubSub stream consumer terminated with error (topic=%s): %s",
                 self._topic,
                 exc,
             )
         finally:
-            # If the subscription never opened, astart() is still blocked on
-            # the readiness event — unblock it so the caller sees the error
-            # promptly rather than hitting the 30s timeout.
-            self._subscription_ready.set()
+            # Wake startup waiters even if opening the subscription failed.
+            self._startup_complete.set()
             # Signal end-of-stream to the async consumer.
             self._post_async(None)
 
