@@ -37,6 +37,10 @@ from dapr_agents.types.streaming import AgentStreamChunk, StreamChunkType
 logger = logging.getLogger(__name__)
 
 
+class PubSubStreamStartupError(RuntimeError):
+    """The Pub/Sub stream subscription could not be opened."""
+
+
 class StreamConsumer(Protocol):
     """Async iterator of ``AgentStreamChunk`` drained from some transport."""
 
@@ -183,15 +187,16 @@ class PubSubStreamConsumer:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_queue: Optional[asyncio.Queue[Optional[AgentStreamChunk]]] = None
         self._stop_event = threading.Event()
+        self._startup_lock = threading.Lock()
         self._startup_complete = threading.Event()
-        self._startup_error: Optional[Exception] = None
+        self._startup_failure: Optional[tuple[str, Optional[Exception]]] = None
         self._thread: Optional[threading.Thread] = None
         self._subscription: Optional[object] = None
         self._started = False
         self._terminated = False
 
     def __aiter__(self) -> "PubSubStreamConsumer":
-        if not self._started:
+        if not self._started and not self._startup_complete.is_set():
             self._start()
         return self
 
@@ -205,22 +210,22 @@ class PubSubStreamConsumer:
         Subsequent calls share the same startup result. If the subscription
         fails to open, raise with the original error as the cause.
         """
-        if not self._started:
-            self._start()
         if not self._startup_complete.is_set():
+            if not self._started:
+                self._start()
             # Wait off the event loop while the thread opens the subscription.
             completed = await asyncio.get_running_loop().run_in_executor(
                 None, self._startup_complete.wait, 30.0
             )
-            if not completed:
-                raise RuntimeError(
-                    f"PubSubStreamConsumer subscription to {self._topic!r} "
-                    "did not become ready within 30s"
-                )
-        if self._startup_error is not None:
-            raise RuntimeError(
-                f"PubSubStreamConsumer subscription to {self._topic!r} failed to open"
-            ) from self._startup_error
+            if not completed and self._finish_startup(
+                failure=("did not become ready within 30s", None)
+            ):
+                self._stop_event.set()
+        if self._startup_failure is not None:
+            message, cause = self._startup_failure
+            raise PubSubStreamStartupError(
+                f"PubSubStreamConsumer subscription to {self._topic!r} {message}"
+            ) from cause
 
     async def __anext__(self) -> AgentStreamChunk:
         if self._terminated:
@@ -236,6 +241,7 @@ class PubSubStreamConsumer:
         return item
 
     async def aclose(self) -> None:
+        self._finish_startup(failure=("closed before startup completed", None))
         self._stop_event.set()
         sub = self._subscription
         if sub is not None and hasattr(sub, "close"):
@@ -250,6 +256,21 @@ class PubSubStreamConsumer:
             self._async_queue.put_nowait(None)
 
     # -- internal ----------------------------------------------------------
+
+    def _finish_startup(
+        self,
+        *,
+        subscription: Optional[object] = None,
+        failure: Optional[tuple[str, Optional[Exception]]] = None,
+    ) -> bool:
+        """Publish the first result across the worker thread and event loop."""
+        with self._startup_lock:
+            if self._startup_complete.is_set():
+                return False
+            self._subscription = subscription
+            self._startup_failure = failure
+            self._startup_complete.set()
+            return True
 
     def _start(self) -> None:
         self._started = True
@@ -273,12 +294,12 @@ class PubSubStreamConsumer:
                     topic=self._topic,
                     dead_letter_topic=self._dead_letter_topic,
                 )
-                self._subscription = subscription
-                # Signal ``astart()`` that the subscription is live. Setting
-                # this AFTER ``subscribe`` returns means callers can rely on
-                # the Dapr gRPC channel having accepted the subscription
-                # before the workflow is scheduled.
-                self._startup_complete.set()
+                # The caller may have timed out or closed while subscribe blocked.
+                if not self._finish_startup(subscription=subscription):
+                    subscription.close()
+                    return
+                if self._stop_event.is_set():
+                    return
                 for msg in subscription:
                     if self._stop_event.is_set():
                         break
@@ -309,18 +330,17 @@ class PubSubStreamConsumer:
                     if _should_terminate(chunk, self._root_instance_id):
                         break
         except Exception as exc:  # noqa: BLE001
-            if not self._startup_complete.is_set():
-                self._startup_error = exc
-            logger.exception(
-                "PubSub stream consumer terminated with error (topic=%s): %s",
-                self._topic,
-                exc,
-            )
+            if self._finish_startup(failure=("failed to open", exc)):
+                logger.warning(f"PubSub subscription to {self._topic!r} failed: {exc}")
+            elif self._startup_failure is None:
+                logger.exception(
+                    "PubSub stream consumer terminated with error (topic=%s): %s",
+                    self._topic,
+                    exc,
+                )
         finally:
-            # Wake startup waiters even if opening the subscription failed.
-            self._startup_complete.set()
-            # Signal end-of-stream to the async consumer.
-            self._post_async(None)
+            if not self._stop_event.is_set():
+                self._post_async(None)
 
     def _parse(self, msg: object) -> Optional[AgentStreamChunk]:
         # Dapr SubscriptionMessage exposes `.data()` for the CloudEvent data.
@@ -361,5 +381,6 @@ class PubSubStreamConsumer:
 __all__ = [
     "InProcessQueueConsumer",
     "PubSubStreamConsumer",
+    "PubSubStreamStartupError",
     "StreamConsumer",
 ]

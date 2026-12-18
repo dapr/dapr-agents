@@ -11,17 +11,20 @@
 # limitations under the License.
 #
 
-"""Lifecycle initialization for direct ``AgentRunner.run_stream`` calls."""
+"""Lifecycle initialization and HTTP handling for agent streams."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any, Callable, Optional
 from unittest.mock import MagicMock
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from dapr.ext.workflow import MCPToolDef
 from fastapi import FastAPI
 
@@ -392,6 +395,7 @@ def test_cancelling_first_iteration_during_schedule(
 @pytest.mark.asyncio
 async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     agent = _make_agent([], mcp_enabled=False)
     workflow_client = MagicMock()
@@ -414,8 +418,84 @@ async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
         assert exc_info.value.__cause__ is startup_error
         workflow_client.schedule_new_workflow.assert_not_called()
         dapr_client.__exit__.assert_called_once()
+        (startup_log,) = (
+            record
+            for record in caplog.records
+            if record.name == "dapr_agents.streaming.consumers"
+        )
+        assert startup_log.levelno == logging.WARNING
+        assert startup_log.exc_info is None
     finally:
         await stream.aclose()
+        runner.shutdown(agent)
+
+
+@pytest.mark.parametrize("media_type", ["text/event-stream", "application/x-ndjson"])
+@pytest.mark.asyncio
+async def test_serve_reports_pubsub_startup_failure(
+    monkeypatch: pytest.MonkeyPatch, media_type: str
+) -> None:
+    agent = _make_agent([], mcp_enabled=False)
+    workflow_client = MagicMock()
+    workflow_client.get_workflow_state.return_value = SimpleNamespace(
+        runtime_status="RUNNING"
+    )
+    runner = AgentRunner(wf_client=workflow_client, client_factory=MagicMock)
+    runner.discover_entry = MagicMock(return_value=lambda: None)
+    runner._wire_pubsub_routes = MagicMock()
+    runner._wire_http_routes = MagicMock()
+    dapr_client = MagicMock()
+    subscribe = dapr_client.__enter__.return_value.subscribe
+    subscribe.side_effect = ConnectionError("subscription initialization failed")
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda: dapr_client)
+    app = runner.serve(agent, app=FastAPI())
+    agent._infra = SimpleNamespace(
+        message_bus_name="bus", stream_topic_name=lambda _instance_id: "stream-topic"
+    )
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            start = await client.post(
+                "/agent/run/stream",
+                headers={"Accept": media_type},
+                json={
+                    "task": "test",
+                    "listener": {
+                        "type": "pubsub",
+                        "pubsub_name": "bus",
+                        "topic": "stream-topic",
+                    },
+                },
+            )
+            reattach = await client.get(
+                "/agent/instances/stream-instance/stream",
+                headers={"Accept": media_type},
+            )
+
+        # A start request is already in the streaming response when startup fails.
+        assert start.status_code == 200
+        assert start.headers["content-type"].startswith(media_type)
+        if media_type == "text/event-stream":
+            event, data, end = start.text.split("\n", maxsplit=2)
+            assert event == "event: error"
+            assert data.startswith("data: ")
+            assert end == "\n"
+            chunk = json.loads(data.removeprefix("data: "))
+        else:
+            chunk = start.json()
+        assert chunk["type"] == StreamChunkType.ERROR.value
+        assert "stream-topic" in chunk["error"]["message"]
+
+        # Reattach opens its subscription before starting the streaming response.
+        assert reattach.status_code == 503
+        assert reattach.headers["content-type"] == "application/json"
+        assert reattach.json() == {"detail": "The Pub/Sub stream is unavailable."}
+        workflow_client.schedule_new_workflow.assert_not_called()
+        assert subscribe.call_count == 2
+        assert dapr_client.__exit__.call_count == 2
+    finally:
         runner.shutdown(agent)
 
 
