@@ -320,6 +320,7 @@ class StructureHandler:
                 "litellm",
                 "iflytek",
                 "atlascloud",
+                "hopscotch",
                 "anthropic",
                 "claude",
             ):
