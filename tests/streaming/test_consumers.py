@@ -16,10 +16,16 @@
 from __future__ import annotations
 
 import asyncio
+from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
 
-from dapr_agents.streaming.consumers import InProcessQueueConsumer
+from dapr_agents.streaming.consumers import (
+    InProcessQueueConsumer,
+    PubSubStreamConsumer,
+    PubSubStreamStartupError,
+)
 from dapr_agents.streaming.listeners import (
     InProcessQueueListener,
     register_in_process_queue,
@@ -44,6 +50,73 @@ def _chunk(
         root_instance_id=root,
         depth=depth,
     )
+
+
+@pytest.mark.asyncio
+async def test_pubsub_consumer_reuses_successful_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    complete = _chunk(seq=1, typ=StreamChunkType.SESSION_COMPLETE)
+    message = MagicMock()
+    message.data.return_value = complete.model_dump(mode="json")
+    subscription = MagicMock()
+    subscription.__iter__.return_value = iter([message])
+    client_context = MagicMock()
+    subscribe = client_context.__enter__.return_value.subscribe
+    subscribe.return_value = subscription
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda: client_context)
+
+    consumer = PubSubStreamConsumer(
+        pubsub_name="bus", topic="stream-topic", root_instance_id="root-1"
+    )
+    try:
+        await consumer.astart()
+        await consumer.astart()
+        assert await asyncio.wait_for(anext(consumer), timeout=5) == complete
+        with pytest.raises(StopAsyncIteration):
+            await anext(consumer)
+        subscribe.assert_called_once()
+    finally:
+        await consumer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pubsub_consumer_timeout_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_subscribe = Event()
+    subscription_closed = Event()
+    subscription = MagicMock()
+    subscription.close.side_effect = subscription_closed.set
+    client_context = MagicMock()
+
+    def subscribe(**_kwargs):
+        assert release_subscribe.wait(timeout=5)
+        return subscription
+
+    client_context.__enter__.return_value.subscribe.side_effect = subscribe
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda: client_context)
+    consumer = PubSubStreamConsumer(
+        pubsub_name="bus", topic="stream-topic", root_instance_id="root-1"
+    )
+    wait_for_startup = MagicMock(return_value=False)
+    monkeypatch.setattr(consumer._startup_complete, "wait", wait_for_startup)
+
+    try:
+        with pytest.raises(PubSubStreamStartupError, match="within 30s"):
+            await anext(consumer)
+        with pytest.raises(PubSubStreamStartupError, match="within 30s"):
+            await anext(consumer)
+        wait_for_startup.assert_called_once_with(30.0)
+
+        release_subscribe.set()
+        assert await asyncio.to_thread(subscription_closed.wait, 5)
+        subscription.__iter__.assert_not_called()
+        with pytest.raises(PubSubStreamStartupError, match="within 30s"):
+            await consumer.astart()
+    finally:
+        release_subscribe.set()
+        await consumer.aclose()
 
 
 @pytest.mark.asyncio
