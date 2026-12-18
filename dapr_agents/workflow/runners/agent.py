@@ -17,7 +17,9 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import re
 import uuid
+from collections import OrderedDict
 from threading import Lock, Thread
 from typing import (
     Any,
@@ -34,9 +36,10 @@ from typing import (
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from dapr_agents.agents.durable import DurableAgent
+from dapr_agents.agents.schemas import TriggerAction
 from dapr_agents.streaming.consumers import (
     InProcessQueueConsumer,
     PubSubStreamConsumer,
@@ -74,6 +77,10 @@ logger = logging.getLogger(__name__)
 _WARNED_IN_PROCESS_DEFAULT: set = set()
 
 R = TypeVar("R")
+
+
+class ConversationConflictError(RuntimeError):
+    """Raised when a run is started for a conversation_id that already has an active run."""
 
 
 class _HitlRespondBody(BaseModel):
@@ -182,6 +189,139 @@ class AgentRunner(WorkflowRunner):
         #   _activation_closers  — teardown closers per agent, drained on shutdown
         self._activated_agent_ids: set[int] = set()
         self._activation_closers: Dict[int, List[Callable[[], None]]] = {}
+        self._active_conversations: OrderedDict[tuple[str, str], Optional[str]] = (
+            OrderedDict()
+        )
+
+    _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+    _MAX_ACTIVE_CONVERSATIONS = 4096
+
+    @classmethod
+    def _extract_conversation_id(
+        cls,
+        payload: Optional[Union[str, Dict[str, Any]]],
+    ) -> Optional[str]:
+        if isinstance(payload, Mapping) and "conversation_id" in payload:
+            conv_id = payload.get("conversation_id")
+            if conv_id is None:
+                return None
+            if not isinstance(conv_id, str) or not cls._CONVERSATION_ID_RE.match(
+                conv_id
+            ):
+                raise ValueError(
+                    f"Invalid conversation_id {conv_id!r}: must be 1-128 characters "
+                    "matching [A-Za-z0-9._-]+."
+                )
+            return conv_id
+        return None
+
+    async def _acquire_conversation_slot(
+        self,
+        agent: DurableAgent,
+        payload: Optional[Union[str, Dict[str, Any]]],
+        detached_instance_id: Optional[str] = None,
+    ) -> Optional[tuple[str, str]]:
+        """Guard against concurrent runs on the same ``conversation_id`` in this runner process.
+
+        Note: ``self._active_conversations`` is bounded best-effort tracking
+        within a single ``AgentRunner`` process; multi-replica deployments
+        require an external coordination layer if strict cross-process
+        exclusivity is needed.
+        """
+        conv_id = self._extract_conversation_id(payload)
+        if not conv_id:
+            return None
+        key = (agent.name, conv_id)
+        with self._lock:
+            if key not in self._active_conversations:
+                self._store_active_conversation_locked(key, detached_instance_id)
+                return key
+            existing_id = self._active_conversations[key]
+            if existing_id is None:
+                raise ConversationConflictError(
+                    f"Conversation '{conv_id}' already has an active run "
+                    f"for agent '{agent.name}'."
+                )
+            if self._wf_client is None:
+                raise ConversationConflictError(
+                    f"Conversation '{conv_id}' has a detached run '{existing_id}' "
+                    f"and no workflow client is available to verify its status for "
+                    f"agent '{agent.name}'."
+                )
+
+        # Query workflow state outside self._lock so we don't block the event
+        # loop or other lock holders during the sidecar round trip.
+        try:
+            state = await asyncio.to_thread(
+                self._wf_client.get_workflow_state,
+                existing_id,
+                fetch_payloads=False,
+            )
+            status_name = (
+                getattr(getattr(state, "runtime_status", None), "name", "") or ""
+            ).upper()
+            still_active = status_name in {"RUNNING", "PENDING", "SUSPENDED"}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to check workflow state for conversation '%s' "
+                "(instance '%s'): %s",
+                conv_id,
+                existing_id,
+                exc,
+            )
+            raise ConversationConflictError(
+                f"Conversation '{conv_id}' state could not be verified "
+                f"for agent '{agent.name}'."
+            ) from exc
+
+        with self._lock:
+            if key in self._active_conversations:
+                current_id = self._active_conversations[key]
+                if current_id != existing_id or still_active:
+                    raise ConversationConflictError(
+                        f"Conversation '{conv_id}' already has an active run "
+                        f"for agent '{agent.name}'."
+                    )
+                # Prune the terminal detached entry before claiming the new slot.
+                self._active_conversations.pop(key, None)
+            self._store_active_conversation_locked(key, detached_instance_id)
+        return key
+
+    def _store_active_conversation_locked(
+        self,
+        key: tuple[str, str],
+        detached_instance_id: Optional[str],
+    ) -> None:
+        self._active_conversations[key] = detached_instance_id
+        self._active_conversations.move_to_end(key)
+        while len(self._active_conversations) > self._MAX_ACTIVE_CONVERSATIONS:
+            # Prefer evicting the oldest detached entry so active attached runs
+            # aren't evicted while still executing.
+            evict_key = next(
+                (k for k, v in self._active_conversations.items() if v is not None),
+                None,
+            )
+            if evict_key is None:
+                break
+            self._active_conversations.pop(evict_key, None)
+
+    def _release_conversation_slot(self, key: Optional[tuple[str, str]]) -> None:
+        if key is None:
+            return
+        with self._lock:
+            self._active_conversations.pop(key, None)
+
+    def _release_conversation_by_instance(
+        self, agent_name: str, instance_id: str
+    ) -> None:
+        with self._lock:
+            to_remove = [
+                k
+                for k, v in self._active_conversations.items()
+                if k[0] == agent_name and v == instance_id
+            ]
+            for k in to_remove:
+                self._active_conversations.pop(k, None)
 
     @staticmethod
     async def _ensure_mcp_connected(agent: DurableAgent) -> None:
@@ -251,15 +391,38 @@ class AgentRunner(WorkflowRunner):
         entry = self.discover_entry(agent)
         logger.debug("[%s] Discovered workflow entry: %s", self._name, entry.__name__)
 
-        return await self.run_workflow_async(
-            entry,
-            payload,
-            instance_id=instance_id,
-            timeout_in_seconds=timeout_in_seconds,
-            fetch_payloads=fetch_payloads,
-            detach=not wait,
-            log=log,
+        if wait:
+            conv_key = await self._acquire_conversation_slot(agent, payload)
+            try:
+                return await self.run_workflow_async(
+                    entry,
+                    payload,
+                    instance_id=instance_id,
+                    timeout_in_seconds=timeout_in_seconds,
+                    fetch_payloads=fetch_payloads,
+                    detach=False,
+                    log=log,
+                )
+            finally:
+                self._release_conversation_slot(conv_key)
+
+        chosen_id = instance_id or uuid.uuid4().hex
+        conv_key = await self._acquire_conversation_slot(
+            agent, payload, detached_instance_id=chosen_id
         )
+        try:
+            return await self.run_workflow_async(
+                entry,
+                payload,
+                instance_id=chosen_id,
+                timeout_in_seconds=timeout_in_seconds,
+                fetch_payloads=fetch_payloads,
+                detach=True,
+                log=log,
+            )
+        except BaseException:
+            self._release_conversation_slot(conv_key)
+            raise
 
     # ------------------------------------------------------------------
     # Streaming
@@ -337,25 +500,29 @@ class AgentRunner(WorkflowRunner):
         # in-process registry entries) BEFORE scheduling the workflow. A
         # fast activity would otherwise emit ``START`` before the pubsub
         # subscription is live, and the first chunk would be lost.
+        conv_key = await self._acquire_conversation_slot(agent, payload_dict)
         try:
-            await consumer.astart()
-        except Exception:
-            await consumer.aclose()
-            raise
+            try:
+                await consumer.astart()
+            except Exception:
+                await consumer.aclose()
+                raise
 
-        try:
-            await self.run_workflow_async(
-                entry,
-                payload_dict,
-                instance_id=chosen_instance_id,
-                timeout_in_seconds=timeout_in_seconds,
-                detach=True,
-                log=False,
-            )
-            async for chunk in consumer:
-                yield chunk
+            try:
+                await self.run_workflow_async(
+                    entry,
+                    payload_dict,
+                    instance_id=chosen_instance_id,
+                    timeout_in_seconds=timeout_in_seconds,
+                    detach=True,
+                    log=False,
+                )
+                async for chunk in consumer:
+                    yield chunk
+            finally:
+                await consumer.aclose()
         finally:
-            await consumer.aclose()
+            self._release_conversation_slot(conv_key)
 
     def _resolve_default_listener(
         self,
@@ -1052,15 +1219,27 @@ class AgentRunner(WorkflowRunner):
             self._default_http_paths.add(entry_path)
 
             async def _start_workflow(
-                body: dict[str, str] = Body(default_factory=dict),
+                body: dict[str, Any] = Body(default_factory=dict),
             ) -> dict[str, str]:
                 payload = body or None
-                instance_id = await self.run(
-                    agent,
-                    payload=payload,
-                    wait=False,
-                    log=True,
-                )
+                if payload is not None:
+                    try:
+                        TriggerAction.model_validate(payload)
+                    except ValidationError as exc:
+                        raise HTTPException(
+                            status_code=422, detail=exc.errors()
+                        ) from exc
+                try:
+                    instance_id = await self.run(
+                        agent,
+                        payload=payload,
+                        wait=False,
+                        log=True,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                except ConversationConflictError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 return {
                     "instance_id": instance_id if instance_id else "",
                     "status_url": status_path.replace(
@@ -1262,9 +1441,12 @@ class AgentRunner(WorkflowRunner):
                 )
 
             payload = state.to_json()
-            payload["runtime_status"] = getattr(
+            runtime_status = getattr(
                 state.runtime_status, "name", str(state.runtime_status)
             )
+            payload["runtime_status"] = runtime_status
+            if runtime_status.upper() not in {"RUNNING", "PENDING", "SUSPENDED"}:
+                self._release_conversation_by_instance(agent.name, instance_id)
             for field in ("created_at", "last_updated_at"):
                 ts = payload.get(field)
                 if ts:

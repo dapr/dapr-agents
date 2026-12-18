@@ -467,10 +467,18 @@ class AgentMemoryConfig:
             whole conversation plus the tool history and appends the resulting
             summary to ``store``. Set to False to skip that call while keeping
             memory configured, e.g. when nothing reads the summary back.
+        conversation_ttl_seconds: Optional TTL (in seconds) applied when
+            persisting cross-run conversation turns in a Dapr state store
+            (``ConversationDaprStateMemory``).
+        max_conversation_history_chars: Optional character budget applied when
+            loading prior cross-run turns for a ``conversation_id`` before the
+            first LLM call (most recent turns kept within budget).
     """
 
     store: MemoryBase = field(default_factory=ConversationListMemory)
     summarize_on_completion: bool = True
+    conversation_ttl_seconds: Optional[int] = None
+    max_conversation_history_chars: Optional[int] = None
 
 
 @dataclass

@@ -41,6 +41,8 @@ from os import getenv
 from dapr_agents.tool.utils.function_calling import sanitize_openai_tool_name
 import dapr.ext.workflow as wf
 
+from dapr_agents.memory.daprstatestore import ConversationDaprStateMemory
+
 from dapr_agents.agents.orchestration import (
     OrchestrationStrategy,
     AgentOrchestrationStrategy,
@@ -167,6 +169,7 @@ logger = get_context_aware_logger(__name__)
 # Fresh runs record this patch and take the history-derived conversation;
 # runs that started before it keep the state-store record. Never rename it.
 _HISTORY_CONVERSATION_PATCH = "history-conversation"
+_CONVERSATION_ID_PATCH = "conversation-id"
 
 # ponytail: bounded by instance count, not bytes. A miss only costs one
 # history fetch, so lower it (or add a byte budget) if conversations are large.
@@ -708,7 +711,32 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         final_message: Dict[str, Any] = {}
         turn = 0
         _workflow_exc: Optional[Exception] = None
+        conversation_id = message.get("conversation_id")
+        if (
+            conversation_id
+            and (self._orchestration_strategy or self.executor is not None)
+            and not ctx.is_replaying
+        ):
+            logger.warning(
+                f"Agent {self.name} received conversation_id={conversation_id!r}, "
+                "which is ignored for orchestrator/executor agents."
+            )
+        use_conversation_id = (
+            bool(conversation_id)
+            and self.memory is not None
+            and not self._orchestration_strategy
+            and self.executor is None
+            and ctx.is_patched(_CONVERSATION_ID_PATCH)
+        )
         transcript = Transcript(execution=ctx.current_utc_datetime.isoformat())
+        if use_conversation_id:
+            prior_messages: List[Dict[str, Any]] = yield ctx.call_activity(
+                self._activity_name(self.load_conversation),
+                input={"conversation_id": conversation_id},
+                retry_policy=self._retry_policy,
+            )
+            if prior_messages:
+                transcript.add(*prior_messages)
         if task:
             transcript.add({"role": "user", "content": task})
 
@@ -1239,6 +1267,25 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             logger.exception(f"Agent {self.name} workflow failed: {exc}")
             _workflow_exc = exc
             final_message = {"role": "assistant", "content": f"Error: {str(exc)}"}
+
+        if use_conversation_id and _workflow_exc is None and final_message:
+            turn_messages: List[Dict[str, Any]] = []
+            if task:
+                turn_messages.append({"role": "user", "content": task})
+            turn_messages.append(
+                {
+                    "role": final_message.get("role", "assistant"),
+                    "content": final_message.get("content") or "",
+                }
+            )
+            yield ctx.call_activity(
+                self._activity_name(self.save_conversation),
+                input={
+                    "conversation_id": conversation_id,
+                    "messages": turn_messages,
+                },
+                retry_policy=self._retry_policy,
+            )
 
         # Orchestrators broadcast the final message to the team for context sharing.
         # Non-orchestrators with broadcast_topic_name are subscribers only.
@@ -6180,6 +6227,94 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
     # (rather than name strings) lets renames flow through automatically and
     # keeps registration / call-site / activity-name builders all reading
     # from the same source of truth.
+    @staticmethod
+    def _conversation_memory_key(conversation_id: str) -> str:
+        """Namespace caller-supplied conversation IDs apart from workflow instance IDs."""
+        return f"conv:{conversation_id}"
+
+    @staticmethod
+    def _trim_conversation_history(
+        messages: List[Dict[str, Any]],
+        max_chars: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """Keep the most recent messages within ``max_chars``, always retaining at least the latest message."""
+        if max_chars is None or max_chars <= 0:
+            return messages
+        kept: List[Dict[str, Any]] = []
+        total = 0
+        for msg in reversed(messages):
+            content_len = len(str(msg.get("content") or ""))
+            if kept and total + content_len > max_chars:
+                break
+            if not kept and content_len > max_chars:
+                # Always keep at least the latest message even if it alone exceeds max_chars.
+                kept.append(msg)
+                break
+            kept.append(msg)
+            total += content_len
+        kept.reverse()
+        # Avoid starting loaded history with an orphaned assistant/non-user turn.
+        if any(msg.get("role") == "user" for msg in kept):
+            while kept and kept[0].get("role") != "user":
+                kept.pop(0)
+        return kept
+
+    def load_conversation(
+        self, ctx: wf.WorkflowActivityContext, payload: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Load prior conversation turns for a caller-supplied ``conversation_id``."""
+        conversation_id = payload.get("conversation_id")
+        if not conversation_id or self.memory is None:
+            return []
+        raw_messages = self.memory.get_messages(
+            self._conversation_memory_key(conversation_id)
+        )
+        cleaned: List[Dict[str, Any]] = []
+        for msg in raw_messages:
+            role = msg.get("role")
+            if not role:
+                continue
+            entry: Dict[str, Any] = {
+                "role": role,
+                "content": msg.get("content") or "",
+            }
+            if msg.get("name"):
+                entry["name"] = msg["name"]
+            cleaned.append(entry)
+        return self._trim_conversation_history(
+            cleaned, self._memory.max_conversation_history_chars
+        )
+
+    def save_conversation(
+        self, ctx: wf.WorkflowActivityContext, payload: Dict[str, Any]
+    ) -> None:
+        """Append completed turn messages once per workflow instance for ``conversation_id``."""
+        conversation_id = payload.get("conversation_id")
+        messages: List[Dict[str, Any]] = list(payload.get("messages") or [])
+        if not conversation_id or not messages or self.memory is None:
+            return
+        key = self._conversation_memory_key(conversation_id)
+        turn_id = getattr(ctx, "workflow_id", None) or payload.get("instance_id")
+        ttl = self._memory.conversation_ttl_seconds
+        if isinstance(self.memory, ConversationDaprStateMemory) and turn_id:
+            self.memory.save_turn_idempotent(
+                messages,
+                key,
+                turn_instance_id=str(turn_id),
+                ttl_in_seconds=ttl,
+            )
+            return
+
+        if turn_id:
+            existing = self.memory.get_messages(key)
+            if any(
+                isinstance(m, dict) and m.get("_turn_instance_id") == str(turn_id)
+                for m in existing
+            ):
+                return
+            messages = [{**m, "_turn_instance_id": str(turn_id)} for m in messages]
+        self.memory.add_messages(messages, key)
+
     def _standard_activities(self) -> tuple[Callable[..., Any], ...]:
         """Activities every DurableAgent registers for the standard loop."""
         return (
@@ -6196,6 +6331,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             self.publish_stream_event,
             self.get_team_members,
             self.load_tools,
+            self.load_conversation,
+            self.save_conversation,
         )
 
     def _agent_orchestration_activities(self) -> tuple[Callable[..., Any], ...]:
