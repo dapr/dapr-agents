@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import MagicMock
 
 import pytest
 
-from dapr_agents.streaming.consumers import InProcessQueueConsumer
+from dapr_agents.streaming.consumers import InProcessQueueConsumer, PubSubStreamConsumer
 from dapr_agents.streaming.listeners import (
     InProcessQueueListener,
     register_in_process_queue,
@@ -44,6 +45,34 @@ def _chunk(
         root_instance_id=root,
         depth=depth,
     )
+
+
+@pytest.mark.asyncio
+async def test_pubsub_consumer_reuses_successful_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    complete = _chunk(seq=1, typ=StreamChunkType.SESSION_COMPLETE)
+    message = MagicMock()
+    message.data.return_value = complete.model_dump(mode="json")
+    subscription = MagicMock()
+    subscription.__iter__.return_value = iter([message])
+    client_context = MagicMock()
+    subscribe = client_context.__enter__.return_value.subscribe
+    subscribe.return_value = subscription
+    monkeypatch.setattr("dapr.clients.DaprClient", lambda: client_context)
+
+    consumer = PubSubStreamConsumer(
+        pubsub_name="bus", topic="stream-topic", root_instance_id="root-1"
+    )
+    try:
+        await consumer.astart()
+        await consumer.astart()
+        assert await asyncio.wait_for(anext(consumer), timeout=5) == complete
+        with pytest.raises(StopAsyncIteration):
+            await anext(consumer)
+        subscribe.assert_called_once()
+    finally:
+        await consumer.aclose()
 
 
 @pytest.mark.asyncio
