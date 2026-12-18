@@ -183,9 +183,15 @@ def build_llm_params(
 
     params: Dict[str, Any] = {"messages": messages}
 
-    # If a concrete return annotation is present, try to resolve a model.
+    # If a concrete return annotation is present, normalize iterable model
+    # containers (e.g. list[Model], tuple[Model, ...], Optional[list[Model]])
+    # into their generated IterableModel before resolving the response model so
+    # structured generation asks the LLM for a collection rather than one object.
     if signature.return_annotation is not inspect.Signature.empty:
-        model_cls = StructureHandler.resolve_response_model(signature.return_annotation)
+        normalized_format = StructureHandler.normalize_iterable_format(
+            signature.return_annotation
+        )
+        model_cls = StructureHandler.resolve_response_model(normalized_format)
         if model_cls:
             params["response_format"] = model_cls
             params["structured_mode"] = structured_mode
@@ -198,6 +204,7 @@ def convert_result(result: Any) -> Any:
 
     Normalization rules:
     - ``LLMChatResponse`` → extract underlying message content.
+    - Generated iterable wrapper model → ``list[dict]``.
     - Pydantic model → ``dict`` via ``model_dump()``.
     - List of Pydantic models → ``list[dict]``.
     - Otherwise → pass through unchanged.
@@ -214,6 +221,9 @@ def convert_result(result: Any) -> Any:
 
     if isinstance(result, BaseMessage):
         return result.model_dump()
+
+    if StructureHandler.is_iterable_model_instance(result):
+        return [item.model_dump() for item in result.objects]
 
     if isinstance(result, BaseModel):
         return result.model_dump()
