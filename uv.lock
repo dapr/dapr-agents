@@ -43,6 +43,9 @@ members = [
     "06-agent-mcp-client-streamablehttp",
     "06-agent-mcp-dapr-workflow",
     "07-data-agent-mcp-chainlit",
+    "09-agents-as-activities-observability",
+    "09-agents-as-tools",
+    "10-agent-executor-echo",
     "10-mcpserver",
     "11-expert-agent-tavily",
     "13-agent-executor-claude",
@@ -354,6 +357,47 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "websockets", specifier = ">=12.0" },
 ]
+
+[[package]]
+name = "09-agents-as-activities-observability"
+version = "0.1.0"
+source = { virtual = "examples/07-agents-as-activities-observability" }
+dependencies = [
+    { name = "dapr-agents" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "dapr-agents", editable = "." },
+    { name = "python-dotenv", specifier = ">=1.2.1" },
+]
+
+[[package]]
+name = "09-agents-as-tools"
+version = "0.1.0"
+source = { virtual = "examples/08-agents-as-tools" }
+dependencies = [
+    { name = "dapr-agents" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "dapr-agents", editable = "." },
+    { name = "python-dotenv", specifier = ">=1.2.1" },
+]
+
+[[package]]
+name = "10-agent-executor-echo"
+version = "0.1.0"
+source = { virtual = "examples/10-agent-executor-echo" }
+dependencies = [
+    { name = "dapr-agents" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "dapr-agents", editable = "." }]
 
 [[package]]
 name = "10-mcpserver"
