@@ -58,6 +58,16 @@ class AtlasCloudClientConfig(BaseModel):
     )
 
 
+class AtlaraClientConfig(BaseModel):
+    base_url: Optional[str] = Field(
+        "https://api.atlara.ai/v1",
+        description="Base URL for the Atlara OpenAI-compatible API",
+    )
+    api_key: Optional[str] = Field(
+        None, description="API key to authenticate the Atlara API"
+    )
+
+
 class MistralClientConfig(BaseModel):
     endpoint: Optional[str] = Field(None, description="Base URL for the Mistral API")
     api_key: Optional[str] = Field(
@@ -285,6 +295,15 @@ class AtlasCloudModelConfig(AtlasCloudClientConfig):
     )
 
 
+class AtlaraModelConfig(AtlaraClientConfig):
+    type: Literal["atlara"] = Field(
+        "atlara", description="Type of the model, must always be 'atlara'"
+    )
+    name: str = Field(
+        default="", description="Name of the model available through Atlara"
+    )
+
+
 class OpenAIParamsBase(BaseModel):
     """
     Common request settings for OpenAI services.
@@ -486,6 +505,25 @@ class AtlasCloudChatCompletionParams(OpenAIParamsBase):
     )
 
 
+class AtlaraChatCompletionParams(OpenAIParamsBase):
+    """
+    Specific settings for the Atlara Chat Completion endpoint.
+
+    Atlara exposes an OpenAI-compatible Chat Completion API, so these
+    parameters mirror the OpenAI-style request settings.
+    """
+
+    n: Optional[int] = Field(
+        1, ge=1, description="Number of chat completion choices to generate"
+    )
+    tools: Optional[List[Dict[str, Any]]] = Field(
+        None, max_length=64, description="List of tools the model may call"
+    )
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = Field(
+        None, description="Controls which tool is called"
+    )
+
+
 class PromptyModelConfig(BaseModel):
     api: Literal["chat", "completion"] = Field(
         "chat", description="The API to use, either 'chat' or 'completion'"
@@ -497,6 +535,7 @@ class PromptyModelConfig(BaseModel):
         NVIDIAModelConfig,
         IFlytekModelConfig,
         AtlasCloudModelConfig,
+        AtlaraModelConfig,
         MistralModelConfig,
         AnthropicModelConfig,
     ] = Field(..., description="Model configuration settings")
@@ -507,6 +546,7 @@ class PromptyModelConfig(BaseModel):
         NVIDIAChatCompletionParams,
         IFlytekChatCompletionParams,
         AtlasCloudChatCompletionParams,
+        AtlaraChatCompletionParams,
         MistralChatCompletionParams,
         AnthropicChatCompletionParams,
     ] = Field(..., description="Parameters for the model request")
@@ -537,6 +577,8 @@ class PromptyModelConfig(BaseModel):
                 configuration = IFlytekModelConfig(**configuration)
             elif configuration.get("type") == "atlascloud":
                 configuration = AtlasCloudModelConfig(**configuration)
+            elif configuration.get("type") == "atlara":
+                configuration = AtlaraModelConfig(**configuration)
             elif configuration.get("type") == "mistral":
                 configuration = MistralModelConfig(**configuration)
             elif configuration.get("type") == "anthropic":
@@ -549,6 +591,7 @@ class PromptyModelConfig(BaseModel):
             | NVIDIAModelConfig
             | IFlytekModelConfig
             | AtlasCloudModelConfig
+            | AtlaraModelConfig
             | MistralModelConfig
             | AnthropicModelConfig,
             configuration,
@@ -568,6 +611,8 @@ class PromptyModelConfig(BaseModel):
                 parameters = IFlytekChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, AtlasCloudModelConfig):
                 parameters = AtlasCloudChatCompletionParams(**parameters)
+            elif configuration and isinstance(configuration, AtlaraModelConfig):
+                parameters = AtlaraChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, MistralModelConfig):
                 parameters = MistralChatCompletionParams(**parameters)
             elif configuration and isinstance(configuration, AnthropicModelConfig):
@@ -579,6 +624,7 @@ class PromptyModelConfig(BaseModel):
             | NVIDIAChatCompletionParams
             | IFlytekChatCompletionParams
             | AtlasCloudChatCompletionParams
+            | AtlaraChatCompletionParams
             | MistralChatCompletionParams
             | AnthropicChatCompletionParams,
             parameters,
