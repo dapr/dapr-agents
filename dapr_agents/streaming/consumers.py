@@ -331,7 +331,7 @@ class PubSubStreamConsumer:
                         break
         except Exception as exc:  # noqa: BLE001
             if self._finish_startup(failure=("failed to open", exc)):
-                logger.warning(f"PubSub subscription to {self._topic!r} failed: {exc}")
+                logger.warning("PubSub subscription to %r failed: %s", self._topic, exc)
             elif self._startup_failure is None:
                 logger.exception(
                     "PubSub stream consumer terminated with error (topic=%s): %s",

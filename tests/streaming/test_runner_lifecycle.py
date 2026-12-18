@@ -30,6 +30,10 @@ from fastapi import FastAPI
 
 from dapr_agents.agents.configs import AgentMCPConfig
 from dapr_agents.agents.durable import DurableAgent
+from dapr_agents.streaming.consumers import (
+    PubSubStreamConsumer,
+    PubSubStreamStartupError,
+)
 from dapr_agents.streaming.listeners import (
     _get_in_process_queue,
     register_in_process_queue,
@@ -406,6 +410,10 @@ async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
     startup_error = ConnectionError("subscription initialization failed")
     dapr_client.__enter__.return_value.subscribe.side_effect = startup_error
     monkeypatch.setattr("dapr.clients.DaprClient", lambda: dapr_client)
+    consumer = PubSubStreamConsumer(
+        pubsub_name="bus", topic="stream-topic", root_instance_id="stream-instance"
+    )
+    monkeypatch.setattr(runner, "_build_stream_consumer", lambda **_kwargs: consumer)
     stream = runner.run_stream(
         agent,
         payload={"task": "test"},
@@ -413,9 +421,10 @@ async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
         listener={"type": "pubsub", "pubsub_name": "bus", "topic": "stream-topic"},
     )
     try:
-        with pytest.raises(RuntimeError, match="stream-topic") as exc_info:
+        with pytest.raises(PubSubStreamStartupError, match="stream-topic") as exc_info:
             await asyncio.wait_for(anext(stream), timeout=5)
         assert exc_info.value.__cause__ is startup_error
+        assert consumer._stop_event.is_set()
         workflow_client.schedule_new_workflow.assert_not_called()
         dapr_client.__exit__.assert_called_once()
         (startup_log,) = (
@@ -426,6 +435,38 @@ async def test_run_stream_does_not_schedule_after_pubsub_startup_failure(
         assert startup_log.levelno == logging.WARNING
         assert startup_log.exc_info is None
     finally:
+        await stream.aclose()
+        runner.shutdown(agent)
+
+
+@pytest.mark.asyncio
+async def test_run_stream_closes_consumer_when_startup_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    agent = _make_agent(events, mcp_enabled=False)
+    runner, consumers = _make_runner(events)
+    startup_entered = asyncio.Event()
+
+    async def block_startup(_consumer: _StreamConsumer) -> None:
+        startup_entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(_StreamConsumer, "astart", block_startup)
+    stream = runner.run_stream(agent, listener={"type": "in_process"})
+    first = asyncio.create_task(anext(stream))
+    try:
+        await asyncio.wait_for(startup_entered.wait(), timeout=5)
+        first.cancel("stream startup cancelled")
+        with pytest.raises(asyncio.CancelledError, match="stream startup cancelled"):
+            await first
+        (consumer,) = consumers
+        assert consumer.closed
+        assert "workflow-schedule" not in events
+    finally:
+        if not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
         await stream.aclose()
         runner.shutdown(agent)
 
