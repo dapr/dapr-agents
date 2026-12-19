@@ -91,6 +91,10 @@ drasi = [
 claude = [
     "claude-agent-sdk>=0.2.159,<0.3.0",
 ]
+# A2A server for a DurableAgent (AgentRunner.serve(a2a=True)).
+a2a = [
+    "a2a-sdk[http-server]>=1.4.0,<2.0.0",
+]
 vectorstore = [
     "torch>=2.7.0",
     "sentence-transformers>=4.1.0,<7.0.0",
