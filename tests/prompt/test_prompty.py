@@ -13,6 +13,11 @@
 
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
+import json
+import sys
+
+import pytest
+
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.prompt.utils.prompty import PromptyHelper
 
@@ -91,6 +96,32 @@ class TestPromptyHelperNormalize:
             )
             == "http://localhost:8080/v1"
         )
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="':' is not allowed in Windows filenames"
+    )
+    def test_bare_file_reference_with_colon_in_path(self, tmp_path, monkeypatch):
+        """A bare file:<path> keeps a path that contains ':' intact."""
+        (tmp_path / "data:v1.json").write_text(json.dumps({"k": "v"}))
+        # process_file() resolves the path against the cwd rather than `parent`
+        # (separate bug), so run from tmp_path to exercise only the split.
+        monkeypatch.chdir(tmp_path)
+        assert PromptyHelper.normalize("file:data:v1.json", parent=tmp_path) == {
+            "k": "v"
+        }
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="':' is not allowed in Windows filenames"
+    )
+    def test_file_reference_with_colon_in_path(self, tmp_path, monkeypatch):
+        """${file:<path>} keeps a path that contains ':' intact."""
+        (tmp_path / "data:v1.json").write_text(json.dumps({"k": "v"}))
+        # process_file() resolves the path against the cwd rather than `parent`
+        # (separate bug), so run from tmp_path to exercise only the split.
+        monkeypatch.chdir(tmp_path)
+        assert PromptyHelper.normalize("${file:data:v1.json}", parent=tmp_path) == {
+            "k": "v"
+        }
 
     def test_plain_string_unchanged(self):
         """A plain string is returned unchanged."""

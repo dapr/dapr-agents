@@ -101,6 +101,22 @@ class PromptyHelper:
             )
 
     @staticmethod
+    def _split_reference(inner: str) -> List[str]:
+        """
+        Split the inside of a ``${...}`` reference into its parts.
+
+        The split is bounded by form, so the last part (a default value or a
+        file path) may itself contain ":", e.g. a URL default.
+
+        Returns:
+            ``["env", NAME, default?]`` for ``env:`` references, otherwise
+            ``[NAME, default?]`` or ``["file", path]``.
+        """
+        if inner.startswith("env:"):
+            return inner.split(":", 2)
+        return inner.split(":", 1)
+
+    @staticmethod
     def resolve_env(
         value: Any, parent: Optional[Path] = None, env_error: bool = True
     ) -> Any:
@@ -114,12 +130,7 @@ class PromptyHelper:
 
         # Handle string values (resolve environment variables or file references)
         if value.startswith("${") and value.endswith("}"):
-            # Bound the split so a default value may itself contain ":" (e.g. a URL).
-            inner = value[2:-1]
-            if inner.startswith("env:"):
-                variable = inner.split(":", 2)  # ["env", NAME, default?]
-            else:
-                variable = inner.split(":", 1)  # [NAME, default?] or ["file", path]
+            variable = PromptyHelper._split_reference(value[2:-1])
 
             # Handle environment variables ${env:VAR_NAME} or legacy ${VAR_NAME}
             if variable[0] == "env" and len(variable) > 1:
@@ -194,12 +205,7 @@ class PromptyHelper:
         if isinstance(attribute, str):
             attribute: str = attribute.strip()
             if attribute.startswith("${") and attribute.endswith("}"):
-                # Bound the split so a default value may itself contain ":" (e.g. a URL).
-                inner = attribute[2:-1]
-                if inner.startswith("env:"):
-                    variable = inner.split(":", 2)  # ["env", NAME, default?]
-                else:
-                    variable = inner.split(":", 1)  # [NAME, default?] or ["file", path]
+                variable = PromptyHelper._split_reference(attribute[2:-1])
                 if variable[0] == "env" and len(variable) > 1:
                     return PromptyHelper.process_env(
                         variable[1],
