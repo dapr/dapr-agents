@@ -114,7 +114,12 @@ class PromptyHelper:
 
         # Handle string values (resolve environment variables or file references)
         if value.startswith("${") and value.endswith("}"):
-            variable = value[2:-1].split(":")
+            # Bound the split so a default value may itself contain ":" (e.g. a URL).
+            inner = value[2:-1]
+            if inner.startswith("env:"):
+                variable = inner.split(":", 2)  # ["env", NAME, default?]
+            else:
+                variable = inner.split(":", 1)  # [NAME, default?] or ["file", path]
 
             # Handle environment variables ${env:VAR_NAME} or legacy ${VAR_NAME}
             if variable[0] == "env" and len(variable) > 1:
@@ -189,7 +194,12 @@ class PromptyHelper:
         if isinstance(attribute, str):
             attribute: str = attribute.strip()
             if attribute.startswith("${") and attribute.endswith("}"):
-                variable = attribute[2:-1].split(":")
+                # Bound the split so a default value may itself contain ":" (e.g. a URL).
+                inner = attribute[2:-1]
+                if inner.startswith("env:"):
+                    variable = inner.split(":", 2)  # ["env", NAME, default?]
+                else:
+                    variable = inner.split(":", 1)  # [NAME, default?] or ["file", path]
                 if variable[0] == "env" and len(variable) > 1:
                     return PromptyHelper.process_env(
                         variable[1],
@@ -210,9 +220,9 @@ class PromptyHelper:
                     return v
             elif (
                 attribute.startswith("file:")
-                and Path(parent / attribute.split(":")[1]).exists()
+                and Path(parent / attribute.split(":", 1)[1]).exists()
             ):
-                return PromptyHelper.process_file(attribute.split(":")[1], parent)
+                return PromptyHelper.process_file(attribute.split(":", 1)[1], parent)
             return attribute
         elif isinstance(attribute, list):
             return [PromptyHelper.normalize(value, parent) for value in attribute]
