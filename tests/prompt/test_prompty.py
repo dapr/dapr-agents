@@ -13,6 +13,11 @@
 
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
+import json
+import sys
+
+import pytest
+
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.prompt.utils.prompty import PromptyHelper
 
@@ -41,6 +46,82 @@ class TestPromptyHelperNormalize:
         """${env:NAME:default} still falls back to the default when unset."""
         monkeypatch.delenv("DA_NORMALIZE_MISSING", raising=False)
         assert PromptyHelper.normalize("${env:DA_NORMALIZE_MISSING:def}") == "def"
+
+    def test_env_prefixed_default_with_colon(self, monkeypatch):
+        """${env:NAME:default} keeps a default that contains ':' intact."""
+        monkeypatch.delenv("DA_NORMALIZE_MISSING", raising=False)
+        assert (
+            PromptyHelper.normalize(
+                "${env:DA_NORMALIZE_MISSING:http://localhost:8080/v1}"
+            )
+            == "http://localhost:8080/v1"
+        )
+
+    def test_legacy_default_with_colon(self, monkeypatch):
+        """${VAR:default} keeps a default that contains ':' intact."""
+        monkeypatch.delenv("DA_NORMALIZE_MISSING", raising=False)
+        assert (
+            PromptyHelper.normalize("${DA_NORMALIZE_MISSING:http://localhost:8080/v1}")
+            == "http://localhost:8080/v1"
+        )
+
+    def test_set_var_wins_over_colon_default(self, monkeypatch):
+        """A set env var is returned instead of a colon-containing default."""
+        monkeypatch.setenv("DA_NORMALIZE_SET", "https://example.com")
+        assert (
+            PromptyHelper.normalize("${env:DA_NORMALIZE_SET:http://localhost:8080/v1}")
+            == "https://example.com"
+        )
+        assert (
+            PromptyHelper.normalize("${DA_NORMALIZE_SET:http://localhost:8080/v1}")
+            == "https://example.com"
+        )
+
+    def test_resolve_env_env_prefixed_default_with_colon(self, monkeypatch):
+        """resolve_env() keeps a colon-containing ${env:NAME:default} intact."""
+        monkeypatch.delenv("DA_NORMALIZE_MISSING", raising=False)
+        assert (
+            PromptyHelper.resolve_env(
+                "${env:DA_NORMALIZE_MISSING:http://localhost:8080/v1}"
+            )
+            == "http://localhost:8080/v1"
+        )
+
+    def test_resolve_env_legacy_default_with_colon(self, monkeypatch):
+        """resolve_env() keeps a colon-containing ${VAR:default} intact."""
+        monkeypatch.delenv("DA_NORMALIZE_MISSING", raising=False)
+        assert (
+            PromptyHelper.resolve_env(
+                "${DA_NORMALIZE_MISSING:http://localhost:8080/v1}"
+            )
+            == "http://localhost:8080/v1"
+        )
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="':' is not allowed in Windows filenames"
+    )
+    def test_bare_file_reference_with_colon_in_path(self, tmp_path, monkeypatch):
+        """A bare file:<path> keeps a path that contains ':' intact."""
+        (tmp_path / "data:v1.json").write_text(json.dumps({"k": "v"}))
+        # process_file() resolves the path against the cwd rather than `parent`
+        # (separate bug), so run from tmp_path to exercise only the split.
+        monkeypatch.chdir(tmp_path)
+        assert PromptyHelper.normalize("file:data:v1.json", parent=tmp_path) == {
+            "k": "v"
+        }
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="':' is not allowed in Windows filenames"
+    )
+    def test_file_reference_with_colon_in_path(self, tmp_path, monkeypatch):
+        """${file:<path>} keeps a path that contains ':' intact."""
+        (tmp_path / "data:v1.json").write_text(json.dumps({"k": "v"}))
+        # process_file() resolves the path against the cwd rather than `parent`
+        # (separate bug), so run from tmp_path to exercise only the split.
+        monkeypatch.chdir(tmp_path)
+        assert PromptyHelper.normalize("${file:data:v1.json}", parent=tmp_path) == {
+            "k": "v"
+        }
 
     def test_plain_string_unchanged(self):
         """A plain string is returned unchanged."""
