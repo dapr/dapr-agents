@@ -318,13 +318,19 @@ def serialize_tools_for_tracing(tools: Any) -> Any:
 # ============================================================================
 
 
+# Dapr Agents provider ids whose well-known gen_ai.provider.name value differs.
+# https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/
+_SEMCONV_PROVIDER_NAMES: Dict[str, str] = {"mistral": "mistral_ai"}
+
+
 def resolve_provider_name(instance: Any) -> str:
     """
-    Map an LLM client class to a ``gen_ai.provider.name`` value.
+    Map an LLM client to a ``gen_ai.provider.name`` value.
 
-    The heuristic inspects the module path of the instance's class so that
-    concrete provider SDKs (OpenAI, NVIDIA, HuggingFace, …) are reported
-    without requiring explicit configuration.
+    Uses the client's own ``provider`` id (set by every ``LLMClientBase``),
+    translated to the semconv well-known value where one exists. An OpenAI
+    client configured for Azure reports ``azure.ai.openai``. Objects without a
+    provider id fall back to a module-path heuristic.
 
     Args:
         instance: LLM client (or any object whose module path hints at the provider).
@@ -332,6 +338,15 @@ def resolve_provider_name(instance: Any) -> str:
     Returns:
         A short, lower-case provider identifier (e.g. ``"openai"``).
     """
+    provider = getattr(instance, "provider", None)
+    if isinstance(provider, str) and provider:
+        if provider == "openai" and (
+            getattr(instance, "azure_endpoint", None)
+            or getattr(instance, "azure_deployment", None)
+        ):
+            return "azure.ai.openai"
+        return _SEMCONV_PROVIDER_NAMES.get(provider, provider)
+
     module = type(instance).__module__ or ""
     if "openai" in module:
         return "openai"
