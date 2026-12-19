@@ -251,3 +251,19 @@ class TestChatPromptTemplateFormatPrompt:
         assert isinstance(result[0], dict)
         assert "role" in result[0]
         assert "content" in result[0]
+
+
+@pytest.mark.parametrize("word", ["user", "assistant", "System", "tool"])
+def test_role_word_in_message_body(word):
+    block = (
+        "system:\nClassify the text.\nuser:\nThanks!\n"
+        f"assistant:\n  {word}  \nuser:\n{{text}}"
+    )
+    template = ChatPromptTemplate.from_messages([("system", block)])
+    messages = template.format_prompt(text="Hello")
+    assert [(m["role"], m["content"]) for m in messages] == [
+        ("system", "Classify the text."),
+        ("user", "Thanks!"),
+        ("assistant", word),
+        ("user", "Hello"),
+    ]

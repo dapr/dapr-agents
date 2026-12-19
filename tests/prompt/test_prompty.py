@@ -97,3 +97,14 @@ user:
         template = prompty.to_prompt_template("jinja2")
 
         assert sorted(template.input_variables) == ["question", "subject", "topic"]
+
+
+def test_role_word_after_empty_message():
+    messages = PromptyHelper.parse_as_messages(
+        "user:\nhello\nassistant:\n  \nuser:\ntool\nassistant:\nassistant"
+    )
+    assert [(m.role, m.content) for m in messages] == [
+        ("user", "hello"),
+        ("user", "tool"),
+        ("assistant", "assistant"),
+    ]

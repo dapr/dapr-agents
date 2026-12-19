@@ -349,21 +349,11 @@ class PromptyHelper:
             logger.info("No role-based content found; returning an empty list.")
             return []
 
-        # Parse the content based on detected roles
-        messages = []
-        role = None
-
-        for chunk in chunks:
-            if chunk.lower() in RoleMap._ROLE_MAP.keys():
-                role = chunk  # Assign role if chunk matches a defined role
-            elif (
-                role
-            ):  # If a role is set, treat this chunk as the content for that role
-                messages.append(PromptyHelper.to_message(role, chunk))
-                role = None
-            else:
-                raise ValueError(f"Unexpected content without a role: {chunk}")
-
+        messages = [
+            PromptyHelper.to_message(role, body)
+            for role, body in zip(chunks[::2], chunks[1::2])
+            if body
+        ]
         return messages
 
     @staticmethod
@@ -385,8 +375,9 @@ class PromptyHelper:
         # Split content by role pattern if a role is detected
         chunks = re.split(role_pattern, content, flags=re.MULTILINE)
 
-        # Filter out any empty or whitespace-only chunks
-        return [chunk.strip() for chunk in chunks if chunk.strip()]
+        if chunks[0].strip():
+            raise ValueError(f"Unexpected content without a role: {chunks[0].strip()}")
+        return [chunk.strip() for chunk in chunks[1:]]
 
     @staticmethod
     def to_message(role: str, content: str) -> BaseMessage:
