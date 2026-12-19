@@ -13,6 +13,12 @@
 
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
+import json
+import re
+from pathlib import Path
+
+import pytest
+
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.prompt.utils.prompty import PromptyHelper
 
@@ -97,3 +103,100 @@ user:
         template = prompty.to_prompt_template("jinja2")
 
         assert sorted(template.input_variables) == ["question", "subject", "topic"]
+
+
+class TestPromptyFileReferences:
+    """Tests that ${file:...} references resolve relative to the .prompty file."""
+
+    PROMPTY_CONTENT = """---
+name: File Reference Test
+model:
+  api: chat
+  configuration:
+    type: openai
+    name: gpt-4o-mini
+  parameters:
+    max_tokens: 50
+sample: ${file:sample.json}
+---
+system:
+You are a helpful assistant.
+
+user:
+{{question}}
+"""
+
+    @pytest.fixture
+    def prompt_dir(self, tmp_path: Path) -> Path:
+        prompts = tmp_path / "prompts"
+        prompts.mkdir()
+        (prompts / "sample.json").write_text(json.dumps({"question": "hi"}))
+        (prompts / "chat.prompty").write_text(self.PROMPTY_CONTENT)
+        return prompts
+
+    def test_load_resolves_file_relative_to_prompty_from_other_cwd(
+        self, prompt_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Loading works when the CWD is not the .prompty file's directory.
+
+        Regression test: process_file used to resolve the reference against the
+        current working directory, discarding the parent path.
+        """
+        other = tmp_path / "other"
+        other.mkdir()
+        monkeypatch.chdir(other)
+
+        prompty = Prompty.load(str(prompt_dir / "chat.prompty"))
+
+        assert prompty.sample == {"question": "hi"}
+
+    def test_load_resolves_file_from_prompty_directory_cwd(
+        self, prompt_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Loading still works when the CWD is the .prompty file's directory."""
+        monkeypatch.chdir(prompt_dir)
+
+        prompty = Prompty.load(str(prompt_dir / "chat.prompty"))
+
+        assert prompty.sample == {"question": "hi"}
+
+    def test_process_file_uses_parent_not_cwd(
+        self, prompt_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """process_file looks up relative paths under the given parent."""
+        monkeypatch.chdir(tmp_path)
+
+        assert PromptyHelper.process_file("sample.json", prompt_dir) == {
+            "question": "hi"
+        }
+
+    def test_process_file_resolves_nested_relative_path(
+        self, prompt_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Relative paths with subdirectories resolve under the parent."""
+        data_dir = prompt_dir / "data"
+        data_dir.mkdir()
+        (data_dir / "nested.json").write_text(json.dumps({"k": "v"}))
+        monkeypatch.chdir(tmp_path)
+
+        assert PromptyHelper.process_file("data/nested.json", prompt_dir) == {"k": "v"}
+
+    def test_process_file_accepts_absolute_path(
+        self, prompt_dir: Path, tmp_path: Path
+    ) -> None:
+        """Absolute paths are used as-is, regardless of the parent."""
+        absolute = prompt_dir / "sample.json"
+
+        assert PromptyHelper.process_file(str(absolute), tmp_path / "unrelated") == {
+            "question": "hi"
+        }
+
+    def test_process_file_missing_reports_path_under_parent(
+        self, prompt_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing file is reported at its location under the parent."""
+        monkeypatch.chdir(tmp_path)
+
+        expected = re.escape(str((prompt_dir / "missing.json").resolve()))
+        with pytest.raises(FileNotFoundError, match=expected):
+            PromptyHelper.process_file("missing.json", prompt_dir)
