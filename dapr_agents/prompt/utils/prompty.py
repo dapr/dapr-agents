@@ -156,7 +156,7 @@ class PromptyHelper:
         """
         Process file resolution and return its contents as JSON.
         """
-        full_path = parent / Path(path).resolve()
+        full_path = (parent / path).resolve()
         if not full_path.exists():
             raise FileNotFoundError(f"File {full_path} not found.")
 
