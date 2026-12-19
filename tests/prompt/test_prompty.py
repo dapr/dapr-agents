@@ -14,6 +14,7 @@
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -196,5 +197,6 @@ user:
         """A missing file is reported at its location under the parent."""
         monkeypatch.chdir(tmp_path)
 
-        with pytest.raises(FileNotFoundError, match="prompts"):
+        expected = re.escape(str((prompt_dir / "missing.json").resolve()))
+        with pytest.raises(FileNotFoundError, match=expected):
             PromptyHelper.process_file("missing.json", prompt_dir)
