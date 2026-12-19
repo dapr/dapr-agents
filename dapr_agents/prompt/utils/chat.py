@@ -269,18 +269,8 @@ class ChatPromptHelper:
         # Split the content on the role pattern.
         chunks = re.split(role_pattern, content, flags=re.MULTILINE)
 
-        # Extract plain text that is not part of role-based content, if any.
-        plain_text = None
-        if (
-            chunks
-            and chunks[0].strip()
-            and chunks[0].lower() not in ChatPromptHelper._ROLE_MAP
-        ):
-            plain_text = chunks.pop(0).strip()
-
-        # Filter out empty or whitespace-only chunks from role-based content.
-        role_chunks = [chunk.strip() for chunk in chunks if chunk.strip()]
-
+        plain_text = chunks[0].strip() or None
+        role_chunks = [chunk.strip() for chunk in chunks[1:]]
         return role_chunks, plain_text
 
     @staticmethod
@@ -321,19 +311,9 @@ class ChatPromptHelper:
             logger.debug("No role-based content found; returning plain text.")
             return [], plain_text
 
-        # Parse each role-based chunk to extract messages.
-        messages = []
-        role = None
-
-        for chunk in role_chunks:
-            if chunk.lower() in ChatPromptHelper._ROLE_MAP.keys():
-                role = chunk  # Assign role if chunk matches a defined role.
-            elif (
-                role
-            ):  # If a role is set, treat this chunk as the content for that role.
-                messages.append(ChatPromptHelper.to_message(role, chunk))
-                role = None
-            else:
-                raise ValueError(f"Unexpected content without a role: {chunk}")
-
+        messages = [
+            ChatPromptHelper.to_message(role, body)
+            for role, body in zip(role_chunks[::2], role_chunks[1::2])
+            if body
+        ]
         return messages, plain_text
