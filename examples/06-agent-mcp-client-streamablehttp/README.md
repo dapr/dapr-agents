@@ -129,6 +129,36 @@ curl -X POST http://localhost:8001/agent/run \
 
 **Expected output:** The agent will initialize the MCP client, connect to the tools module via Streamable HTTP transport, and fetch weather information for New York using the MCP tools. The results will be stored in state files.
 
+### Connecting to a Remote Streamable HTTP MCP Server
+
+You can also connect directly to a hosted Streamable HTTP MCP server without running `server.py` locally. `remote_agent.py` defaults to the public [battle.training](https://battle.training) MCP endpoint (`https://api.battle.training/mcp`), which exposes read-only arena tools (seasons, ladders, rules, matches) without authentication.
+
+1. Inspect the remote tools without needing `OPENAI_API_KEY` or a local server:
+
+```bash
+uv run python remote_agent.py --list-tools
+```
+
+2. Run the `DurableAgent` against the remote MCP server (override `MCP_SERVER_URL` to point to any other Streamable HTTP MCP server):
+
+```bash
+temp_resources_folder=$(../resolve_env_templates.py ./components)
+dapr run \
+  --app-id remoteappmcp-http \
+  --app-port 8001 \
+  --resources-path "$temp_resources_folder" \
+  -- python remote_agent.py
+rm -rf "$temp_resources_folder"
+```
+
+3. Send a test request:
+
+```bash
+curl -X POST http://localhost:8001/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"task": "Show the current battle.training ladder top 5 and summarize the rules."}'
+```
+
 ## Key Concepts
 
 ### MCP Tool Definition
