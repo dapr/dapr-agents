@@ -129,36 +129,6 @@ curl -X POST http://localhost:8001/agent/run \
 
 **Expected output:** The agent will initialize the MCP client, connect to the tools module via Streamable HTTP transport, and fetch weather information for New York using the MCP tools. The results will be stored in state files.
 
-### Connecting to a Remote Streamable HTTP MCP Server
-
-You can also connect directly to a hosted Streamable HTTP MCP server without running `server.py` locally. `remote_agent.py` defaults to the public [battle.training](https://battle.training) MCP endpoint (`https://api.battle.training/mcp`), which exposes read-only arena tools (seasons, ladders, rules, matches) without authentication.
-
-1. Inspect the remote tools without needing `OPENAI_API_KEY` or a local server:
-
-```bash
-uv run python remote_agent.py --list-tools
-```
-
-2. Run the `DurableAgent` against the remote MCP server (override `MCP_SERVER_URL` to point to any other Streamable HTTP MCP server):
-
-```bash
-temp_resources_folder=$(../resolve_env_templates.py ./components)
-dapr run \
-  --app-id remoteappmcp-http \
-  --app-port 8001 \
-  --resources-path "$temp_resources_folder" \
-  -- python remote_agent.py
-rm -rf "$temp_resources_folder"
-```
-
-3. Send a test request:
-
-```bash
-curl -X POST http://localhost:8001/agent/run \
-  -H "Content-Type: application/json" \
-  -d '{"task": "Show the current battle.training ladder top 5 and summarize the rules."}'
-```
-
 ## Key Concepts
 
 ### MCP Tool Definition
@@ -200,3 +170,36 @@ After completing this example, you might want to explore:
 - Creating more complex MCP tools with actual API integrations
 - Deploying your agent as a Dapr microservice in Kubernetes
 - Exploring the [MCP specification](https://modelcontextprotocol.io/) for advanced usage
+
+### Connecting to a Remote Streamable HTTP MCP Server
+
+`remote_agent.py` pairs with the local `server.py` by default (`http://localhost:8000/mcp/`), and also lets you pass any remote Streamable HTTP MCP endpoint via `--url` or `MCP_SERVER_URL`. For example, you can test against the public [battle.training](https://battle.training) MCP endpoint (`https://api.battle.training/mcp`), which exposes arena tools (seasons, ladders, rules, matches) without authentication at the time of writing.
+
+> **Security note:** Tool descriptions and tool outputs returned by any third-party remote MCP server are untrusted input to the LLM. Review the tools a remote server exposes before connecting an agent with write permissions or state side effects.
+
+1. Inspect the tools exposed by a remote endpoint without needing `OPENAI_API_KEY` or a local server:
+
+```bash
+uv run python remote_agent.py --url https://api.battle.training/mcp --server-name battle_training --list-tools
+```
+
+2. Run the `DurableAgent` against a remote MCP server (if you override `--port`, update `--app-port` to match):
+
+```bash
+temp_resources_folder=$(../resolve_env_templates.py ./components)
+dapr run \
+  --app-id remoteappmcp-http \
+  --app-port 8001 \
+  --resources-path "$temp_resources_folder" \
+  -- python remote_agent.py --url https://api.battle.training/mcp --server-name battle_training --port 8001
+rm -rf "$temp_resources_folder"
+```
+
+3. Send a test request:
+
+```bash
+curl -X POST http://localhost:8001/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"task": "Show the current battle.training ladder top 5 and summarize the rules."}'
+```
+

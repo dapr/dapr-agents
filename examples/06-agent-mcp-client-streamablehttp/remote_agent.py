@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 
 from dapr_agents import DurableAgent
 from dapr_agents.agents.configs import (
@@ -32,8 +33,10 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "https://api.battle.training/mcp")
-MCP_SERVER_NAME = os.getenv("MCP_SERVER_NAME", "battle_training")
+# Defaults match the local server in app.py; override via --url or MCP_SERVER_URL
+# to connect to a remote Streamable HTTP MCP server.
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://localhost:8000/mcp/")
+MCP_SERVER_NAME = os.getenv("MCP_SERVER_NAME", "local")
 
 
 async def _load_mcp_tools(server_name: str, url: str) -> list:
@@ -45,6 +48,7 @@ async def _load_mcp_tools(server_name: str, url: str) -> list:
         )
         return client.get_all_tools()
     finally:
+        # Matches app.py teardown handling for anyio cancel-scope exit in MCPClient.close().
         try:
             await client.close()
         except RuntimeError as exc:
@@ -54,19 +58,23 @@ async def _load_mcp_tools(server_name: str, url: str) -> list:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Connect a Dapr DurableAgent to a remote Streamable HTTP MCP server."
+        description="Connect a Dapr DurableAgent to a local or remote Streamable HTTP MCP server."
     )
-    parser.add_argument("--url", default=MCP_SERVER_URL, help="Remote MCP server URL.")
+    parser.add_argument(
+        "--url",
+        default=MCP_SERVER_URL,
+        help="Streamable HTTP MCP server URL (defaults to MCP_SERVER_URL or http://localhost:8000/mcp/).",
+    )
     parser.add_argument(
         "--server-name",
         default=MCP_SERVER_NAME,
-        help="Logical name for the remote MCP server.",
+        help="Logical name for the MCP server.",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=8001,
-        help="HTTP port for AgentRunner.serve().",
+        help="HTTP port for AgentRunner.serve() (must match --app-port when running under dapr run).",
     )
     parser.add_argument(
         "--list-tools",
@@ -85,7 +93,7 @@ def main() -> None:
         tools = asyncio.run(_load_mcp_tools(args.server_name, args.url))
     except Exception:
         logger.exception("Failed to load MCP tools from %s", args.url)
-        return
+        sys.exit(1)
 
     if args.list_tools:
         print(f"Discovered {len(tools)} tools from {args.url}:")
@@ -101,7 +109,7 @@ def main() -> None:
 
     pubsub = AgentPubSubConfig(
         pubsub_name="messagepubsub",
-        agent_topic="arena.requests",
+        agent_topic="mcp.requests",
         broadcast_topic="agents.broadcast",
     )
     state = AgentStateConfig(
@@ -109,7 +117,7 @@ def main() -> None:
     )
     registry = AgentRegistryConfig(
         store=StateStoreService(store_name="agentregistrystore"),
-        team_name="arena-team",
+        team_name="mcp-team",
     )
     execution = AgentExecutionConfig(max_iterations=4)
     memory = AgentMemoryConfig(
@@ -119,12 +127,12 @@ def main() -> None:
     )
 
     agent = DurableAgent(
-        name="ArenaScout",
-        role="Remote MCP Assistant",
-        goal="Inspect live arena seasons, ladders, rules, and matches via remote MCP tools.",
+        name="RemoteMcpAgent",
+        role="Streamable HTTP MCP Assistant",
+        goal="Inspect and invoke tools exposed by a configured Streamable HTTP MCP server.",
         instructions=[
             "Answer clearly and concisely.",
-            "Call the remote MCP tools to retrieve up-to-date arena data.",
+            "Use the configured MCP tools when live data improves accuracy.",
         ],
         tools=tools,
         pubsub=pubsub,
