@@ -81,6 +81,23 @@ async def test_pubsub_consumer_reuses_successful_startup(
 
 
 @pytest.mark.asyncio
+async def test_pubsub_consumer_closed_before_startup_stops_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_factory = MagicMock()
+    monkeypatch.setattr("dapr.clients.DaprClient", client_factory)
+    consumer = PubSubStreamConsumer(
+        pubsub_name="bus", topic="stream-topic", root_instance_id="root-1"
+    )
+    await consumer.aclose()
+
+    with pytest.raises(StopAsyncIteration):
+        await anext(consumer)
+    assert [chunk async for chunk in consumer] == []
+    client_factory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_pubsub_consumer_timeout_is_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

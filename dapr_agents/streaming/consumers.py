@@ -241,6 +241,7 @@ class PubSubStreamConsumer:
         return item
 
     async def aclose(self) -> None:
+        self._terminated = True
         self._finish_startup(failure=("closed before startup completed", None))
         self._stop_event.set()
         sub = self._subscription
