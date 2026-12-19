@@ -40,6 +40,7 @@ from dapr_agents.agents.durable import DurableAgent
 from dapr_agents.streaming.consumers import (
     InProcessQueueConsumer,
     PubSubStreamConsumer,
+    PubSubStreamStartupError,
 )
 from dapr_agents.streaming.keys import (
     INCLUDE_COMPLETE_MESSAGE,
@@ -339,11 +340,6 @@ class AgentRunner(WorkflowRunner):
         # subscription is live, and the first chunk would be lost.
         try:
             await consumer.astart()
-        except Exception:
-            await consumer.aclose()
-            raise
-
-        try:
             await self.run_workflow_async(
                 entry,
                 payload_dict,
@@ -1358,8 +1354,12 @@ class AgentRunner(WorkflowRunner):
                 )
                 try:
                     await consumer.astart()
-                except Exception:
+                except (Exception, asyncio.CancelledError) as exc:
                     await consumer.aclose()
+                    if isinstance(exc, PubSubStreamStartupError):
+                        raise HTTPException(
+                            status_code=503, detail="The Pub/Sub stream is unavailable."
+                        ) from exc
                     raise
 
                 accept = (request.headers.get("accept") or "").lower()
