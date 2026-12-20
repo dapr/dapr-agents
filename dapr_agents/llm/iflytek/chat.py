@@ -190,7 +190,7 @@ class IFlytekChatClient(IFlytekClientBase, ChatClientBase):
 
         # 5) Override model & max_tokens if provided
         params["model"] = model or self.model
-        params["max_tokens"] = max_tokens or self.max_tokens
+        params["max_tokens"] = max_tokens or params.get("max_tokens") or self.max_tokens
 
         # 6) Inject tools / response_format / structured_mode
         params = RequestHandler.process_params(
