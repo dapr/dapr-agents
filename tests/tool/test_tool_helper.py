@@ -96,3 +96,20 @@ def test_infer_func_schema_keeps_annotated_metadata():
     schema = wrapped.to_function_call()
     wrapped_props = schema["function"]["parameters"]["properties"]
     assert wrapped_props["city"]["description"] == "City name"
+
+
+def var_args_func(query: str, limit: int = 5, *args, **kwargs):
+    """Search with pass-through options."""
+    return query, limit, args, kwargs
+
+
+def test_infer_func_schema_skips_var_positional_and_var_keyword():
+    # `*args`/`**kwargs` used to become required string fields, so a model
+    # could never call a tool declared as `def f(query, **kwargs)`
+    model = ToolHelper.infer_func_schema(var_args_func)
+    schema = model.model_json_schema()
+    assert list(schema["properties"]) == ["query", "limit"]
+    assert schema["required"] == ["query"]
+
+    wrapped = tool(var_args_func)
+    assert wrapped.run(query="oslo") == ("oslo", 5, (), {})

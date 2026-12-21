@@ -100,6 +100,10 @@ class ToolHelper:
         has_type_hints = False
 
         for param_name, param in sig.parameters.items():
+            # *args/**kwargs are not tool arguments; as fields they would be
+            # required string params the model has no way to fill meaningfully
+            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+                continue
             field_type = type_hints.get(
                 param_name,
                 param.annotation if param.annotation != Parameter.empty else str,
