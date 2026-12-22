@@ -69,6 +69,7 @@ class PostgresVectorStore(VectorStoreBase):
         super().model_post_init(__context)
 
         try:
+            import psycopg
             from psycopg_pool import ConnectionPool
             from pgvector.psycopg import register_vector
         except ImportError as e:
@@ -78,18 +79,20 @@ class PostgresVectorStore(VectorStoreBase):
             ) from e
 
         try:
+            # register_vector needs the extension, so create it once before
+            # the pool opens any connections.
+            with psycopg.connect(
+                self.connection_string, **self.pool_config.get("kwargs", {})
+            ) as conn:
+                conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                logger.info("pgvector extension ensured in the database.")
+
+            # configure runs on every connection the pool opens, so each one
+            # adapts pgvector types, not just the first.
             self.pool: ConnectionPool = ConnectionPool(
-                self.connection_string, **self.pool_config
+                self.connection_string, configure=register_vector, **self.pool_config
             )
             with self.pool.connection() as conn:
-                # Enable the pgvector extension if not already enabled
-                with conn.cursor() as cursor:
-                    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                    logger.info("pgvector extension ensured in the database.")
-
-                # Register vector type with psycopg
-                register_vector(conn)
-
                 # Create the table
                 with conn.cursor() as cursor:
                     embedding_column = (

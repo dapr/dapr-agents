@@ -62,6 +62,7 @@ def pg_modules(monkeypatch):
     fake_psycopg_types = ModuleType("psycopg.types")
     fake_psycopg_types.json = fake_psycopg_json
     fake_psycopg = ModuleType("psycopg")
+    fake_psycopg.connect = MagicMock(return_value=conn)
     fake_psycopg.types = fake_psycopg_types
     monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
     monkeypatch.setitem(sys.modules, "psycopg.types", fake_psycopg_types)
