@@ -392,6 +392,9 @@ class AgentTool(BaseModel):
 
                 validated_args = self.args_model(**kwargs)
                 out = validated_args.model_dump(exclude_none=True)
+                # Extra keys for a `**kwargs` function go through unchanged,
+                # including an explicit None
+                out.update(validated_args.model_extra or {})
 
                 # Always return flat args for executors (unwrap if model was kwargs-wrapped)
                 if (

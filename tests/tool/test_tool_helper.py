@@ -113,3 +113,32 @@ def test_infer_func_schema_skips_var_positional_and_var_keyword():
 
     wrapped = tool(var_args_func)
     assert wrapped.run(query="oslo") == ("oslo", 5, (), {})
+
+
+def test_var_keyword_extras_reach_the_function():
+    wrapped = tool(var_args_func)
+    assert wrapped.run(query="oslo", region="eu", tag=None) == (
+        "oslo",
+        5,
+        (),
+        {"region": "eu", "tag": None},
+    )
+
+
+def only_kwargs(**kwargs):
+    """Return whatever was passed."""
+    return kwargs
+
+
+def test_kwargs_only_function_has_no_properties_and_forwards_extras():
+    schema = ToolHelper.infer_func_schema(only_kwargs).model_json_schema()
+    assert schema["properties"] == {}
+    assert "required" not in schema
+
+    wrapped = tool(only_kwargs)
+    assert wrapped.run(a=1) == {"a": 1}
+    assert wrapped.run() == {}
+
+
+def test_extra_keys_are_still_ignored_without_var_keyword():
+    assert tool(sample_func).run(a=1, unknown=2) == 1

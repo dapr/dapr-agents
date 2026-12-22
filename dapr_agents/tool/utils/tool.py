@@ -16,7 +16,7 @@ from inspect import Parameter, signature
 from typing import Any, Callable, Dict, Optional, Type, Union, get_type_hints
 
 from mcp.types import Tool as MCPTool
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from dapr_agents.tool.utils.function_calling import validate_and_format_tool
 from dapr_agents.types import ToolError
@@ -83,6 +83,10 @@ class ToolHelper:
         """
         Generates a Pydantic schema based on the function's signature and type hints.
 
+        ``*args`` and ``**kwargs`` do not become fields. A function that takes
+        ``**kwargs`` gets a model that allows extra keys, so arguments it does not
+        name still reach it.
+
         Args:
             func (Callable): The function from which to derive the schema.
             name (Optional[str]): An optional name for the generated Pydantic model.
@@ -98,11 +102,15 @@ class ToolHelper:
             type_hints = {}
         fields: Dict[str, Any] = {}
         has_type_hints = False
+        config: Optional[ConfigDict] = None
 
         for param_name, param in sig.parameters.items():
             # *args/**kwargs are not tool arguments; as fields they would be
             # required string params the model has no way to fill meaningfully
-            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+            if param.kind == Parameter.VAR_POSITIONAL:
+                continue
+            if param.kind == Parameter.VAR_KEYWORD:
+                config = ConfigDict(extra="allow")
                 continue
             field_type = type_hints.get(
                 param_name,
@@ -121,12 +129,8 @@ class ToolHelper:
             logger.warning(
                 f"No type hints provided for function '{func.__name__}'. Defaulting to 'str'."
             )
-        return (
-            create_model(model_name, __module__=func.__module__, **fields)
-            if fields
-            else create_model(
-                model_name, __base__=BaseModel, __module__=func.__module__
-            )
+        return create_model(
+            model_name, __config__=config, __module__=func.__module__, **fields
         )
 
     @staticmethod
