@@ -121,6 +121,11 @@ class PostgresVectorStore(VectorStoreBase):
 
                 # Create global index for fixed-dimension embeddings
                 if self.embedding_dim and self.index_type == "flat":
+                    if self.index_params:
+                        raise ValueError(
+                            "index_params is not supported with index_type='flat', "
+                            "which creates no index."
+                        )
                     logger.info("index_type 'flat': no index created.")
                 elif self.embedding_dim:
                     index_params = (
@@ -143,6 +148,9 @@ class PostgresVectorStore(VectorStoreBase):
                     )
         except Exception as e:
             logger.error(f"Failed to initialize PostgresVectorStore: {e}")
+            # The caller never gets the store, so nothing else can close the pool.
+            if self.pool is not None:
+                self.pool.close()
             raise
 
     def _ensure_partial_index(self, dimension: int):

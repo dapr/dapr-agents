@@ -112,6 +112,8 @@ class TestSearchSimilarMetadataFilterBinding:
         store.search_similar(query_embeddings=[0.1, 0.2])
         query, params = pg_modules.execute.call_args[0]
         assert "ARRAY" not in query
+        # pgvector has no operator for double precision[], so the cast is required.
+        assert "%s::vector" in query
         assert [0.1, 0.2] in params
 
     def test_limit_param_is_not_shadowed_by_metadata_filter_keys(
@@ -200,3 +202,72 @@ class TestAddIterableDocuments:
             ("id-1", "first"),
             ("id-2", "second"),
         ]
+
+
+def _create_index_queries(cursor) -> List[str]:
+    return [
+        call.args[0]
+        for call in cursor.execute.call_args_list
+        if "CREATE INDEX" in call.args[0]
+    ]
+
+
+class TestFixedDimensionIndex:
+    @pytest.mark.parametrize(
+        "index_type, with_clause",
+        [("ivfflat", "WITH (lists=100)"), ("hnsw", "WITH (m=16, ef_construction=64)")],
+    )
+    def test_default_index_params_match_index_type(
+        self, pg_modules, index_type, with_clause
+    ):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            embedding_dim=2,
+            index_type=index_type,
+        )
+
+        [query] = _create_index_queries(pg_modules)
+        assert f"USING {index_type}" in query
+        assert with_clause in query
+
+    def test_flat_creates_no_index(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            embedding_dim=2,
+            index_type="flat",
+        )
+
+        assert _create_index_queries(pg_modules) == []
+
+    def test_flat_rejects_index_params(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        with pytest.raises(ValueError, match="flat"):
+            PostgresVectorStore(
+                connection_string="postgresql://localhost/test",
+                embedding_function=_NoopEmbedder(),
+                embedding_dim=2,
+                index_type="flat",
+                index_params={"lists": 10},
+            )
+
+    def test_pool_is_closed_when_setup_fails(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        pg_modules.execute.side_effect = RuntimeError("setup failed")
+
+        with pytest.raises(RuntimeError, match="setup failed"):
+            PostgresVectorStore(
+                connection_string="postgresql://localhost/test",
+                embedding_function=_NoopEmbedder(),
+                embedding_dim=2,
+            )
+
+        pool = sys.modules["psycopg_pool"].ConnectionPool.return_value
+        pool.close.assert_called_once()
