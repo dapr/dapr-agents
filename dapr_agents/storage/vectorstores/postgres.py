@@ -21,6 +21,13 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# pgvector rejects options that belong to the other index type, so each type
+# gets only its own defaults. "flat" has no pgvector index: searches scan.
+_DEFAULT_INDEX_PARAMS = {
+    "ivfflat": {"lists": 100},
+    "hnsw": {"m": 16, "ef_construction": 64},
+}
+
 
 class PostgresVectorStore(VectorStoreBase):
     """
@@ -47,8 +54,11 @@ class PostgresVectorStore(VectorStoreBase):
         "ivfflat", description="The type of index to use for vector search."
     )
     index_params: Dict = Field(
-        default_factory=lambda: {"lists": 100, "m": 16, "ef_construction": 64},
-        description="Parameters for the vector index.",
+        default_factory=dict,
+        description=(
+            "Parameters for the vector index. Empty uses the defaults for "
+            "index_type (ivfflat: lists=100; hnsw: m=16, ef_construction=64)."
+        ),
     )
 
     pool: Optional[Any] = Field(
@@ -110,13 +120,18 @@ class PostgresVectorStore(VectorStoreBase):
                     logger.info(f"Table '{self.table_name}' ensured.")
 
                 # Create global index for fixed-dimension embeddings
-                if self.embedding_dim:
+                if self.embedding_dim and self.index_type == "flat":
+                    logger.info("index_type 'flat': no index created.")
+                elif self.embedding_dim:
+                    index_params = (
+                        self.index_params or _DEFAULT_INDEX_PARAMS[self.index_type]
+                    )
                     with conn.cursor() as cursor:
                         cursor.execute(
                             f"""
                             CREATE INDEX IF NOT EXISTS {self.table_name}_embedding_idx
                             ON {self.table_name} USING {self.index_type} (embedding vector_cosine_ops)
-                            WITH ({", ".join(f"{k}={v}" for k, v in self.index_params.items())});
+                            WITH ({", ".join(f"{k}={v}" for k, v in index_params.items())});
                             """
                         )
                         logger.info(
@@ -440,8 +455,11 @@ class PostgresVectorStore(VectorStoreBase):
                         # rather than formatting it into the query text: floats
                         # like nan/inf don't round-trip through repr() as valid
                         # SQL, and add()/update() already bind embeddings this way.
+                        # The ::vector cast is required: a plain list is sent as
+                        # double precision[], which pgvector only casts to vector
+                        # on assignment (INSERT/UPDATE), not inside an operator.
                         query = f"""
-                        SELECT id, document, metadata, 1 - (embedding {operator} %s) AS similarity
+                        SELECT id, document, metadata, 1 - (embedding {operator} %s::vector) AS similarity
                         FROM {self.table_name}
                         """
                         params = [embedding]
