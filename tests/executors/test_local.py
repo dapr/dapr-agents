@@ -24,6 +24,31 @@ from dapr_agents.executors.local import LocalCodeExecutor
 PROBE_TIMEOUT = 5
 
 
+class TestRunSubprocess:
+    @pytest.mark.asyncio
+    async def test_failed_command_returns_its_traceback(self, tmp_path):
+        executor = LocalCodeExecutor(cache_dir=tmp_path)
+        cmd = [sys.executable, "-c", "raise ValueError('boom')"]
+        result = await executor._run_subprocess(cmd, 10)
+        assert result.status == "error"
+        assert "ValueError: boom" in result.output
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "script, expected",
+        [
+            pytest.param("echo out; echo err >&2; exit 3", "out\nerr\n", id="both"),
+            pytest.param("echo out; exit 3", "out\n", id="stdout-only"),
+            pytest.param("exit 3", "", id="silent"),
+            pytest.param("echo out; echo warning >&2", "out\n", id="success"),
+        ],
+    )
+    async def test_stderr_is_added_only_on_failure(self, tmp_path, script, expected):
+        executor = LocalCodeExecutor(cache_dir=tmp_path)
+        result = await executor._run_subprocess(["sh", "-c", script], 10)
+        assert result.output == expected
+
+
 class TestGetMissingPackages:
     @pytest.mark.asyncio
     async def test_installed_package_is_not_reported_missing(self):
