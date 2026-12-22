@@ -35,17 +35,40 @@ class TestRunSubprocess:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "script, expected",
+        "script, status, expected",
         [
-            pytest.param("echo out; echo err >&2; exit 3", "out\nerr\n", id="both"),
-            pytest.param("echo out; exit 3", "out\n", id="stdout-only"),
-            pytest.param("exit 3", "", id="silent"),
-            pytest.param("echo out; echo warning >&2", "out\n", id="success"),
+            pytest.param(
+                "echo out; echo err >&2; exit 3", "error", "out\nerr\n", id="both"
+            ),
+            pytest.param(
+                "printf out; echo err >&2; exit 3",
+                "error",
+                "out\nerr\n",
+                id="stdout-without-newline",
+            ),
+            pytest.param("echo out; exit 3", "error", "out\n", id="stdout-only"),
+            pytest.param("echo err >&2; exit 3", "error", "err\n", id="stderr-only"),
+            pytest.param("exit 3", "error", "", id="silent"),
+            pytest.param(
+                r"printf '\377' >&2; exit 1", "error", "\ufffd", id="stderr-not-utf8"
+            ),
+            pytest.param(
+                r"printf '\377'; echo err >&2; exit 1",
+                "error",
+                "\ufffd\nerr\n",
+                id="stdout-not-utf8",
+            ),
+            pytest.param(
+                "echo out; echo warning >&2", "success", "out\n", id="success"
+            ),
         ],
     )
-    async def test_stderr_is_added_only_on_failure(self, tmp_path, script, expected):
+    async def test_stderr_is_added_only_on_failure(
+        self, tmp_path, script, status, expected
+    ):
         executor = LocalCodeExecutor(cache_dir=tmp_path)
         result = await executor._run_subprocess(["sh", "-c", script], 10)
+        assert result.status == status
         assert result.output == expected
 
 
