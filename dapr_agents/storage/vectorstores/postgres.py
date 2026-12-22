@@ -149,8 +149,15 @@ class PostgresVectorStore(VectorStoreBase):
         except Exception as e:
             logger.error(f"Failed to initialize PostgresVectorStore: {e}")
             # The caller never gets the store, so nothing else can close the pool.
+            # A failure to close must not replace the setup error.
             if self.pool is not None:
-                self.pool.close()
+                try:
+                    self.pool.close()
+                except Exception:
+                    logger.warning(
+                        "Failed to close connection pool after init failure",
+                        exc_info=True,
+                    )
             raise
 
     def _ensure_partial_index(self, dimension: int):

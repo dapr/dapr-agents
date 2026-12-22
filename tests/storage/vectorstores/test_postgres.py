@@ -271,3 +271,17 @@ class TestFixedDimensionIndex:
 
         pool = sys.modules["psycopg_pool"].ConnectionPool.return_value
         pool.close.assert_called_once()
+
+    def test_setup_error_is_raised_when_pool_close_fails(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        pg_modules.execute.side_effect = RuntimeError("setup failed")
+        pool = sys.modules["psycopg_pool"].ConnectionPool.return_value
+        pool.close.side_effect = RuntimeError("close failed")
+
+        with pytest.raises(RuntimeError, match="setup failed"):
+            PostgresVectorStore(
+                connection_string="postgresql://localhost/test",
+                embedding_function=_NoopEmbedder(),
+                embedding_dim=2,
+            )
