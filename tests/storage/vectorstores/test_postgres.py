@@ -81,6 +81,64 @@ def store(pg_modules):
     )
 
 
+class TestPoolConfigure:
+    """Every pooled connection must get pgvector's adapters, not just the
+    one model_post_init uses (test_postgres_pool.py covers this on a real
+    database, but skips without one)."""
+
+    def test_pool_configure_registers_vector(self, store):
+        configure = sys.modules["psycopg_pool"].ConnectionPool.call_args.kwargs[
+            "configure"
+        ]
+        register_vector = sys.modules["pgvector.psycopg"].register_vector
+        register_vector.reset_mock()
+        conn = MagicMock()
+
+        configure(conn)
+
+        register_vector.assert_called_once_with(conn)
+
+    def test_user_configure_runs_after_register_vector(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        calls = []
+        sys.modules["pgvector.psycopg"].register_vector.side_effect = lambda conn: (
+            calls.append("register_vector")
+        )
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            pool_config={"min_size": 1, "configure": lambda conn: calls.append("user")},
+        )
+        pool_kwargs = sys.modules["psycopg_pool"].ConnectionPool.call_args.kwargs
+        calls.clear()
+
+        pool_kwargs["configure"](MagicMock())
+
+        assert calls == ["register_vector", "user"]
+        assert pool_kwargs["min_size"] == 1
+
+    def test_extension_is_created_before_pool_opens(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        executed = sys.modules["psycopg"].connect.return_value.execute
+        pool_cls = sys.modules["psycopg_pool"].ConnectionPool
+        executed_before_pool = []
+
+        def make_pool(*args, **kwargs):
+            executed_before_pool.extend(c.args[0] for c in executed.call_args_list)
+            return pool_cls.return_value
+
+        pool_cls.side_effect = make_pool
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+        )
+
+        assert executed_before_pool == ["CREATE EXTENSION IF NOT EXISTS vector;"]
+
+
 class TestSearchSimilarDistanceMetricValidation:
     def test_rejects_unknown_distance_metric(self, store, pg_modules):
         with pytest.raises(ValueError, match="distance_metric"):

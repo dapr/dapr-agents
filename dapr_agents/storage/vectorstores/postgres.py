@@ -88,9 +88,18 @@ class PostgresVectorStore(VectorStoreBase):
                 logger.info("pgvector extension ensured in the database.")
 
             # configure runs on every connection the pool opens, so each one
-            # adapts pgvector types, not just the first.
+            # adapts pgvector types, not just the first. A configure callback
+            # passed in pool_config still runs, after register_vector.
+            pool_config = dict(self.pool_config)
+            user_configure = pool_config.pop("configure", None)
+
+            def configure(conn):
+                register_vector(conn)
+                if user_configure:
+                    user_configure(conn)
+
             self.pool: ConnectionPool = ConnectionPool(
-                self.connection_string, configure=register_vector, **self.pool_config
+                self.connection_string, configure=configure, **pool_config
             )
             with self.pool.connection() as conn:
                 # Create the table
