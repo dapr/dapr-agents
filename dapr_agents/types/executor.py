@@ -11,7 +11,7 @@
 # limitations under the License.
 #
 
-from typing import List
+from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -39,8 +39,8 @@ class CodeSnippet(BaseModel):
         description="The programming language of the code snippet (e.g., 'python', 'javascript').",
     )
     code: str = Field(..., description="The actual source code to be executed.")
-    timeout: int = Field(
-        5,
+    timeout: Optional[int] = Field(
+        None,
         description="Per-snippet timeout (seconds). Executor falls back to the request-level timeout if omitted.",
     )
 

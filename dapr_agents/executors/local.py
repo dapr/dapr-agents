@@ -131,7 +131,9 @@ class LocalCodeExecutor(CodeExecutorBase):
             )
 
             # Run it
-            snip_timeout = getattr(snippet, "timeout", request.timeout)
+            snip_timeout = (
+                snippet.timeout if snippet.timeout is not None else request.timeout
+            )
             results.append(await self._run_subprocess(final_cmd, snip_timeout))
 
             logger.info(
