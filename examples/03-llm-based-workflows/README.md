@@ -37,7 +37,7 @@ uv sync --active
 
 ## Configuration
 
-The example includes an OpenAI component configuration in the `components` directory. You have two options to configure your API key:
+The example includes an OpenAI component configuration in the `resources` directory. You have two options to configure your API key:
 
 ### Option 1: Using Environment Variables (Recommended)
 
@@ -47,42 +47,24 @@ The example includes an OpenAI component configuration in the `components` direc
 OPENAI_API_KEY=your_api_key_here
 ```
 
-2. When running the examples with Dapr, use the helper script to resolve environment variables:
+2. Export the environment variables before running (the `openai` component in `resources/openai.yaml` reads the key through `envRef: OPENAI_API_KEY`):
 
 #### macOS / Linux (Bash)
+
 ```bash
 # Get the environment variables from the .env file:
 export $(grep -v '^#' ../../.env | xargs)
-
-# Create a temporary resources folder with resolved environment variables
-temp_resources_folder=$(../resolve_env_templates.py ./components)
-
-# Run your dapr command with the temporary resources
-uv run dapr run --app-id dapr-agent-wf --resources-path $temp_resources_folder -- python sequential_workflow.py
-
-# Clean up when done
-rm -rf $temp_resources_folder
 ```
 
 #### Windows (PowerShell)
+
 ```powershell
 # Get the environment variables from the .env file:
-Get-Content .env | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object {
+Get-Content ../../.env | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object {
     $name, $value = $_.Split('=', 2)
     [System.Environment]::SetEnvironmentVariable($name, $value, "Process")
 }
-
-# Create a temporary resources folder with resolved environment variables
-$temp_resources_folder = python ../resolve_env_templates.py ./components
-
-# Run your dapr command with the temporary resources
-uv run dapr run --app-id dapr-agent-wf --resources-path $temp_resources_folder -- python sequential_workflow.py
-
-# Clean up when done
-Remove-Item -Recurse -Force $temp_resources_folder
 ```
-
-> The temporary resources folder will be automatically deleted when the Dapr sidecar is stopped or when the computer is restarted.
 
 ### Option 2: Direct Component Configuration
 
@@ -99,7 +81,7 @@ spec:
       value: "YOUR_OPENAI_API_KEY"
 ```
 
-Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key.
+Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key. In `resources/openai.yaml`, replace the `envRef: OPENAI_API_KEY` line with `value: "YOUR_OPENAI_API_KEY"` (do not keep both `envRef` and `value` on the same entry).
 
 > Many LLM providers are compatible with OpenAI's API (DeepSeek, Google AI, etc.) and can be used with this component by configuring the appropriate parameters. Dapr also has [native support](https://docs.dapr.io/reference/components-reference/supported-conversation/) for other providers like Google AI, Anthropic, Mistral, DeepSeek, etc.
 
@@ -111,9 +93,9 @@ Make sure Dapr is initialized on your system:
 dapr init
 ```
 
-The example includes other necessary Dapr components in the `components` directory. For example, the workflow state store component:
+The example includes other necessary Dapr components in the `resources` directory. For example, the workflow state store component:
 
-Look at the `workflowstate.yaml` file in the `components` directory:
+Look at the `workflowstate.yaml` file in the `resources` directory:
 
 ```yaml
 apiVersion: dapr.io/v1alpha1
@@ -139,7 +121,7 @@ spec:
 Run the simplest possible LLM workflow—one activity that asks for a short biography.
 
 ```bash
-uv run dapr run --app-id dapr-agent-wf-single --resources-path $temp_resources_folder -- python 01_single_activity_workflow.py
+uv run dapr run --app-id dapr-agent-wf-single --resources-path ./resources -- python 01_single_activity_workflow.py
 ```
 
 **Why start here?**
@@ -152,7 +134,7 @@ uv run dapr run --app-id dapr-agent-wf-single --resources-path $temp_resources_f
 Extend the previous sample by enforcing a JSON schema with Pydantic.
 
 ```bash
-uv run dapr run --app-id dapr-agent-wf-structured --resources-path $temp_resources_folder -- python 02_single_structured_activity_workflow.py
+uv run dapr run --app-id dapr-agent-wf-structured --resources-path ./resources -- python 02_single_structured_activity_workflow.py
 ```
 
 **Key ideas**
@@ -164,7 +146,7 @@ uv run dapr run --app-id dapr-agent-wf-structured --resources-path $temp_resourc
 This workflow chains two LLM activities: pick a LOTR character, then fetch a famous quote.
 
 ```bash
-uv run dapr run --app-id dapr-agent-wf-sequence --resources-path $temp_resources_folder -- python 03_sequential_workflow.py
+uv run dapr run --app-id dapr-agent-wf-sequence --resources-path ./resources -- python 03_sequential_workflow.py
 ```
 
 **How it works**
@@ -177,7 +159,7 @@ uv run dapr run --app-id dapr-agent-wf-sequence --resources-path $temp_resources
 The fan-out/fan-in pattern for research: generate questions, gather answers in parallel, then synthesize a report.
 
 ```bash
-uv run dapr run --app-id dapr-agent-research --resources-path $temp_resources_folder -- python 04_parallel_workflow.py
+uv run dapr run --app-id dapr-agent-research --resources-path ./resources -- python 04_parallel_workflow.py
 ```
 
 **How it works**
