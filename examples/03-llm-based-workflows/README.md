@@ -60,7 +60,7 @@ export $(grep -v '^#' ../../.env | xargs)
 
 ```powershell
 # Get the environment variables from the .env file:
-Get-Content .env | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object {
+Get-Content ../../.env | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object {
     $name, $value = $_.Split('=', 2)
     [System.Environment]::SetEnvironmentVariable($name, $value, "Process")
 }
@@ -81,7 +81,7 @@ spec:
       value: "YOUR_OPENAI_API_KEY"
 ```
 
-Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key.
+Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key. In `resources/openai.yaml`, replace the `envRef: OPENAI_API_KEY` line with `value: "YOUR_OPENAI_API_KEY"` (do not keep both `envRef` and `value` on the same entry).
 
 > Many LLM providers are compatible with OpenAI's API (DeepSeek, Google AI, etc.) and can be used with this component by configuring the appropriate parameters. Dapr also has [native support](https://docs.dapr.io/reference/components-reference/supported-conversation/) for other providers like Google AI, Anthropic, Mistral, DeepSeek, etc.
 

@@ -21,7 +21,3 @@ spec:
   metadata:
   - name: key
     envRef: OPENAI_API_KEY
-  - name: model
-    value: "{{OPENAI_MODEL}}"
-  - name: endpoint
-    value: "{{OPENAI_BASE_URL}}"
