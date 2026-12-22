@@ -90,6 +90,14 @@ class TestSnippetTimeout:
         assert await self._timeouts_used(request, tmp_path) == [2, 30]
 
     @pytest.mark.asyncio
+    async def test_zero_snippet_timeout_is_kept(self, tmp_path):
+        request = ExecutionRequest(
+            snippets=[CodeSnippet(language="sh", code="true", timeout=0)],
+            timeout=30,
+        )
+        assert await self._timeouts_used(request, tmp_path) == [0]
+
+    @pytest.mark.asyncio
     async def test_defaults_keep_five_second_limit(self, tmp_path):
         request = ExecutionRequest(snippets=[CodeSnippet(language="sh", code="true")])
         assert await self._timeouts_used(request, tmp_path) == [5]
