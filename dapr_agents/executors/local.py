@@ -328,10 +328,16 @@ class LocalCodeExecutor(CodeExecutorBase):
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
             status = "success" if proc.returncode == 0 else "error"
+            output = out.decode(errors="replace")
             if err:
-                logger.debug("stderr: %s", err.decode().strip())
+                stderr = err.decode(errors="replace")
+                logger.debug("stderr: %s", stderr.strip())
+                if status == "error":
+                    if output and not output.endswith("\n"):
+                        output += "\n"
+                    output += stderr
             return ExecutionResult(
-                status=status, output=out.decode(), exit_code=proc.returncode
+                status=status, output=output, exit_code=proc.returncode
             )
 
         except asyncio.TimeoutError:
