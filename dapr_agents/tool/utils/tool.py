@@ -13,7 +13,17 @@
 
 import logging
 from inspect import Parameter, signature
-from typing import Any, Callable, Dict, Optional, Type, Union, get_type_hints
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Optional,
+    Type,
+    Union,
+    Unpack,
+    get_origin,
+    get_type_hints,
+)
 
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, Field, create_model
@@ -23,6 +33,19 @@ from dapr_agents.types import ToolError
 from dapr_agents.types.tools import GeminiFunctionDefinition, OAIFunctionDefinition
 
 logger = logging.getLogger(__name__)
+
+
+def _extras_model(value_type: Any) -> Type[BaseModel]:
+    """Base model that accepts extra keys and validates their values as ``value_type``."""
+    if get_origin(value_type) is Unpack:
+        # Unpack[TypedDict] describes the keys, not the type of every value
+        value_type = Any
+
+    class ExtrasModel(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        __pydantic_extra__: Dict[str, value_type]
+
+    return ExtrasModel
 
 
 class ToolHelper:
@@ -85,7 +108,7 @@ class ToolHelper:
 
         ``*args`` and ``**kwargs`` do not become fields. A function that takes
         ``**kwargs`` gets a model that allows extra keys, so arguments it does not
-        name still reach it.
+        name still reach it. With ``**kwargs: int`` each extra value must be an int.
 
         Args:
             func (Callable): The function from which to derive the schema.
@@ -102,7 +125,7 @@ class ToolHelper:
             type_hints = {}
         fields: Dict[str, Any] = {}
         has_type_hints = False
-        config: Optional[ConfigDict] = None
+        base: Type[BaseModel] = BaseModel
 
         for param_name, param in sig.parameters.items():
             # *args/**kwargs are not tool arguments; as fields they would be
@@ -110,7 +133,7 @@ class ToolHelper:
             if param.kind == Parameter.VAR_POSITIONAL:
                 continue
             if param.kind == Parameter.VAR_KEYWORD:
-                config = ConfigDict(extra="allow")
+                base = _extras_model(type_hints.get(param_name, Any))
                 continue
             field_type = type_hints.get(
                 param_name,
@@ -130,7 +153,7 @@ class ToolHelper:
                 f"No type hints provided for function '{func.__name__}'. Defaulting to 'str'."
             )
         return create_model(
-            model_name, __config__=config, __module__=func.__module__, **fields
+            model_name, __base__=base, __module__=func.__module__, **fields
         )
 
     @staticmethod

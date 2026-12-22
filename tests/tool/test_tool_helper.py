@@ -16,13 +16,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, List, Literal
+from typing import Annotated, List, Literal, TypedDict, Unpack
 
 import pytest
 from pydantic import Field, ValidationError
 
 from dapr_agents import tool
 from dapr_agents.tool.utils.tool import ToolHelper
+from dapr_agents.types import ToolError
 
 
 @dataclass
@@ -142,3 +143,54 @@ def test_kwargs_only_function_has_no_properties_and_forwards_extras():
 
 def test_extra_keys_are_still_ignored_without_var_keyword():
     assert tool(sample_func).run(a=1, unknown=2) == 1
+
+
+def typed_kwargs(name: str, **counts: int):
+    """Return the counts."""
+    return counts
+
+
+def test_annotated_var_keyword_validates_the_extra_values():
+    wrapped = tool(typed_kwargs)
+    assert wrapped.run(name="a", x=1, y="2") == {"x": 1, "y": 2}
+    with pytest.raises(ToolError):
+        wrapped.run(name="a", x="many")
+
+
+class SearchOptions(TypedDict, total=False):
+    region: str
+    limit: int
+
+
+def unpacked_kwargs(**options: Unpack[SearchOptions]):
+    """Return the options."""
+    return options
+
+
+def test_unpacked_typed_dict_is_not_used_as_the_value_type():
+    assert tool(unpacked_kwargs).run(region="eu", limit=3) == {
+        "region": "eu",
+        "limit": 3,
+    }
+
+
+@pytest.mark.parametrize("tool_format", ["openai", "dapr", "claude"])
+@pytest.mark.parametrize(
+    ("func", "expected"),
+    [(var_args_func, True), (typed_kwargs, {"type": "integer"})],
+)
+def test_formatted_tool_allows_the_extra_keys(func, expected, tool_format):
+    formatted = ToolHelper.format_tool(func, tool_format=tool_format)
+    if tool_format == "claude":
+        parameters = formatted["input_schema"]
+    else:
+        # `additionalProperties` other than False is only valid without strict mode
+        assert not formatted["function"].get("strict")
+        parameters = formatted["function"]["parameters"]
+    assert parameters["additionalProperties"] == expected
+
+
+@pytest.mark.parametrize("tool_format", ["openai", "dapr"])
+def test_formatted_tool_has_no_additional_properties_without_var_keyword(tool_format):
+    formatted = ToolHelper.format_tool(sample_func, tool_format=tool_format)
+    assert "additionalProperties" not in formatted["function"]["parameters"]
