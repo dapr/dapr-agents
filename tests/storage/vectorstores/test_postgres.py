@@ -167,6 +167,25 @@ class TestPoolConfigure:
         connect_kwargs = sys.modules["psycopg"].connect.call_args.kwargs
         assert connect_kwargs.get("connect_timeout") == expected
 
+    def test_extension_connection_uses_pool_connection_class(self, pg_modules):
+        """A connection_class in pool_config (e.g. one that injects an auth
+        token in connect()) must open the one-off connection too."""
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        connection_class = MagicMock()
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            pool_config={"connection_class": connection_class},
+        )
+
+        connection_class.connect.assert_called_once()
+        assert connection_class.connect.call_args.args == (
+            "postgresql://localhost/test",
+        )
+        sys.modules["psycopg"].connect.assert_not_called()
+
 
 class TestSearchSimilarDistanceMetricValidation:
     def test_rejects_unknown_distance_metric(self, store, pg_modules):

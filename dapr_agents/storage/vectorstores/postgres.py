@@ -91,7 +91,11 @@ class PostgresVectorStore(VectorStoreBase):
                 connect_kwargs["connect_timeout"] = max(
                     1, int(self.pool_config.get("timeout", 30))
                 )
-            with psycopg.connect(self.connection_string, **connect_kwargs) as conn:
+            # Connect the way the pool will, e.g. a connection_class that
+            # injects an auth token in connect().
+            connection_class = self.pool_config.get("connection_class")
+            connect = connection_class.connect if connection_class else psycopg.connect
+            with connect(self.connection_string, **connect_kwargs) as conn:
                 conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
                 logger.info("pgvector extension ensured in the database.")
 
