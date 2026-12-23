@@ -138,6 +138,35 @@ class TestPoolConfigure:
 
         assert executed_before_pool == ["CREATE EXTENSION IF NOT EXISTS vector;"]
 
+    @pytest.mark.parametrize(
+        "connection_string, pool_config, expected",
+        [
+            ("postgresql://localhost/test", {}, 30),
+            ("postgresql://localhost/test", {"timeout": 5}, 5),
+            (
+                "postgresql://localhost/test",
+                {"kwargs": {"connect_timeout": 7}},
+                7,
+            ),
+            ("postgresql://localhost/test?connect_timeout=9", {}, None),
+        ],
+    )
+    def test_extension_connection_has_a_connect_timeout(
+        self, pg_modules, connection_string, pool_config, expected
+    ):
+        """Without connect_timeout an unreachable host blocks startup until
+        the OS TCP timeout. A value set in kwargs or the DSN wins."""
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        PostgresVectorStore(
+            connection_string=connection_string,
+            embedding_function=_NoopEmbedder(),
+            pool_config=pool_config,
+        )
+
+        connect_kwargs = sys.modules["psycopg"].connect.call_args.kwargs
+        assert connect_kwargs.get("connect_timeout") == expected
+
 
 class TestSearchSimilarDistanceMetricValidation:
     def test_rejects_unknown_distance_metric(self, store, pg_modules):

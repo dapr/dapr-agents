@@ -80,10 +80,18 @@ class PostgresVectorStore(VectorStoreBase):
 
         try:
             # register_vector needs the extension, so create it once before
-            # the pool opens any connections.
-            with psycopg.connect(
-                self.connection_string, **self.pool_config.get("kwargs", {})
-            ) as conn:
+            # the pool opens any connections. Without connect_timeout libpq
+            # waits for the OS TCP timeout on an unreachable host, so bound
+            # it by the pool's timeout unless the user set one.
+            connect_kwargs = dict(self.pool_config.get("kwargs", {}))
+            if (
+                "connect_timeout" not in connect_kwargs
+                and "connect_timeout" not in self.connection_string
+            ):
+                connect_kwargs["connect_timeout"] = max(
+                    1, int(self.pool_config.get("timeout", 30))
+                )
+            with psycopg.connect(self.connection_string, **connect_kwargs) as conn:
                 conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
                 logger.info("pgvector extension ensured in the database.")
 
@@ -93,7 +101,7 @@ class PostgresVectorStore(VectorStoreBase):
             pool_config = dict(self.pool_config)
             user_configure = pool_config.pop("configure", None)
 
-            def configure(conn):
+            def configure(conn: "psycopg.Connection[Any]") -> None:
                 register_vector(conn)
                 if user_configure:
                     user_configure(conn)
