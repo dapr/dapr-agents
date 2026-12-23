@@ -69,6 +69,7 @@ class PostgresVectorStore(VectorStoreBase):
         super().model_post_init(__context)
 
         try:
+            import psycopg
             from psycopg_pool import ConnectionPool
             from pgvector.psycopg import register_vector
         except ImportError as e:
@@ -78,18 +79,41 @@ class PostgresVectorStore(VectorStoreBase):
             ) from e
 
         try:
+            # register_vector needs the extension, so create it once before
+            # the pool opens any connections. Without connect_timeout libpq
+            # waits for the OS TCP timeout on an unreachable host, so bound
+            # it by the pool's timeout unless the user set one.
+            connect_kwargs = dict(self.pool_config.get("kwargs", {}))
+            if (
+                "connect_timeout" not in connect_kwargs
+                and "connect_timeout" not in self.connection_string
+            ):
+                connect_kwargs["connect_timeout"] = max(
+                    1, int(self.pool_config.get("timeout", 30))
+                )
+            # Connect the way the pool will, e.g. a connection_class that
+            # injects an auth token in connect().
+            connection_class = self.pool_config.get("connection_class")
+            connect = connection_class.connect if connection_class else psycopg.connect
+            with connect(self.connection_string, **connect_kwargs) as conn:
+                conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                logger.info("pgvector extension ensured in the database.")
+
+            # configure runs on every connection the pool opens, so each one
+            # adapts pgvector types, not just the first. A configure callback
+            # passed in pool_config still runs, after register_vector.
+            pool_config = dict(self.pool_config)
+            user_configure = pool_config.pop("configure", None)
+
+            def configure(conn: "psycopg.Connection[Any]") -> None:
+                register_vector(conn)
+                if user_configure:
+                    user_configure(conn)
+
             self.pool: ConnectionPool = ConnectionPool(
-                self.connection_string, **self.pool_config
+                self.connection_string, configure=configure, **pool_config
             )
             with self.pool.connection() as conn:
-                # Enable the pgvector extension if not already enabled
-                with conn.cursor() as cursor:
-                    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                    logger.info("pgvector extension ensured in the database.")
-
-                # Register vector type with psycopg
-                register_vector(conn)
-
                 # Create the table
                 with conn.cursor() as cursor:
                     embedding_column = (

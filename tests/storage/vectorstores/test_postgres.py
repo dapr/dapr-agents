@@ -62,6 +62,7 @@ def pg_modules(monkeypatch):
     fake_psycopg_types = ModuleType("psycopg.types")
     fake_psycopg_types.json = fake_psycopg_json
     fake_psycopg = ModuleType("psycopg")
+    fake_psycopg.connect = MagicMock(return_value=conn)
     fake_psycopg.types = fake_psycopg_types
     monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
     monkeypatch.setitem(sys.modules, "psycopg.types", fake_psycopg_types)
@@ -78,6 +79,112 @@ def store(pg_modules):
         connection_string="postgresql://localhost/test",
         embedding_function=_NoopEmbedder(),
     )
+
+
+class TestPoolConfigure:
+    """Every pooled connection must get pgvector's adapters, not just the
+    one model_post_init uses (test_postgres_pool.py covers this on a real
+    database, but skips without one)."""
+
+    def test_pool_configure_registers_vector(self, store):
+        configure = sys.modules["psycopg_pool"].ConnectionPool.call_args.kwargs[
+            "configure"
+        ]
+        register_vector = sys.modules["pgvector.psycopg"].register_vector
+        register_vector.reset_mock()
+        conn = MagicMock()
+
+        configure(conn)
+
+        register_vector.assert_called_once_with(conn)
+
+    def test_user_configure_runs_after_register_vector(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        calls = []
+        sys.modules["pgvector.psycopg"].register_vector.side_effect = lambda conn: (
+            calls.append("register_vector")
+        )
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            pool_config={"min_size": 1, "configure": lambda conn: calls.append("user")},
+        )
+        pool_kwargs = sys.modules["psycopg_pool"].ConnectionPool.call_args.kwargs
+        calls.clear()
+
+        pool_kwargs["configure"](MagicMock())
+
+        assert calls == ["register_vector", "user"]
+        assert pool_kwargs["min_size"] == 1
+
+    def test_extension_is_created_before_pool_opens(self, pg_modules):
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        executed = sys.modules["psycopg"].connect.return_value.execute
+        pool_cls = sys.modules["psycopg_pool"].ConnectionPool
+        executed_before_pool = []
+
+        def make_pool(*args, **kwargs):
+            executed_before_pool.extend(c.args[0] for c in executed.call_args_list)
+            return pool_cls.return_value
+
+        pool_cls.side_effect = make_pool
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+        )
+
+        assert executed_before_pool == ["CREATE EXTENSION IF NOT EXISTS vector;"]
+
+    @pytest.mark.parametrize(
+        "connection_string, pool_config, expected",
+        [
+            ("postgresql://localhost/test", {}, 30),
+            ("postgresql://localhost/test", {"timeout": 5}, 5),
+            (
+                "postgresql://localhost/test",
+                {"kwargs": {"connect_timeout": 7}},
+                7,
+            ),
+            ("postgresql://localhost/test?connect_timeout=9", {}, None),
+        ],
+    )
+    def test_extension_connection_has_a_connect_timeout(
+        self, pg_modules, connection_string, pool_config, expected
+    ):
+        """Without connect_timeout an unreachable host blocks startup until
+        the OS TCP timeout. A value set in kwargs or the DSN wins."""
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        PostgresVectorStore(
+            connection_string=connection_string,
+            embedding_function=_NoopEmbedder(),
+            pool_config=pool_config,
+        )
+
+        connect_kwargs = sys.modules["psycopg"].connect.call_args.kwargs
+        assert connect_kwargs.get("connect_timeout") == expected
+
+    def test_extension_connection_uses_pool_connection_class(self, pg_modules):
+        """A connection_class in pool_config (e.g. one that injects an auth
+        token in connect()) must open the one-off connection too."""
+        from dapr_agents.storage.vectorstores.postgres import PostgresVectorStore
+
+        connection_class = MagicMock()
+
+        PostgresVectorStore(
+            connection_string="postgresql://localhost/test",
+            embedding_function=_NoopEmbedder(),
+            pool_config={"connection_class": connection_class},
+        )
+
+        connection_class.connect.assert_called_once()
+        assert connection_class.connect.call_args.args == (
+            "postgresql://localhost/test",
+        )
+        sys.modules["psycopg"].connect.assert_not_called()
 
 
 class TestSearchSimilarDistanceMetricValidation:
