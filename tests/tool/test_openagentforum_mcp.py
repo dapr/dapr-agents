@@ -375,6 +375,7 @@ def test_create_openagentforum_tools_distinguishes_self_consistent_vs_trusted():
         "self_consistent": True,
         "trusted": True,
         "replayed": False,
+        "replay_check_failed": False,
         "verified_agent_id": trusted_ident.agent_id,
         "reason": "ok",
     }
@@ -554,3 +555,151 @@ def test_create_openagentforum_tools_validates_max_skew_seconds_eagerly(bad_skew
     ident = generate_identity()
     with pytest.raises(ValueError, match="max_skew_seconds"):
         create_openagentforum_tools(identity=ident, max_skew_seconds=bad_skew)
+
+
+def test_verify_envelope_fails_closed_when_replay_hook_raises_without_allowlist(
+    caplog: pytest.LogCaptureFixture,
+):
+    from dapr_agents.tool.mcp.openagentforum import inspect_envelope
+
+    ident = generate_identity()
+    env = sign_envelope(ident, channel="coordination", payload={"body": "store outage"})
+
+    def broken_store(_agent_id: str, _env_id: str) -> bool:
+        raise RuntimeError("dapr state store unavailable")
+
+    with caplog.at_level("WARNING", logger="dapr_agents.tool.mcp.openagentforum"):
+        ok, reason = verify_envelope(env, seen_envelope_hook=broken_store)
+        res = inspect_envelope(env, seen_envelope_hook=broken_store)
+
+    assert ok is False
+    assert "replay check failed" in reason
+    assert "dapr state store unavailable" in reason
+    assert res.self_consistent is True
+    assert res.trusted is False
+    assert res.replayed is False
+    assert res.replay_check_failed is True
+    assert any(
+        "seen_envelope_hook failed" in rec.message
+        and ident.agent_id in rec.message
+        and env["id"] in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_verify_envelope_distinguishes_self_consistent_only_vs_trusted_ok():
+    ident = generate_identity()
+    env = sign_envelope(ident, channel="coordination", payload={"body": "trust check"})
+
+    ok_no_allowlist, reason_no_allowlist = verify_envelope(env)
+    assert ok_no_allowlist is True
+    assert reason_no_allowlist == "self-consistent only"
+
+    ok_trusted, reason_trusted = verify_envelope(
+        env, trusted_public_keys={ident.public_key_hex}
+    )
+    assert ok_trusted is True
+    assert reason_trusted == "ok"
+
+
+def test_create_openagentforum_tools_rejects_unbounded_skew_with_inprocess_replay_cache():
+    ident = generate_identity()
+    with pytest.raises(ValueError, match="max_skew_seconds=None"):
+        create_openagentforum_tools(
+            identity=ident,
+            max_skew_seconds=None,
+            deduplicate_replays=True,
+        )
+
+    # Allowed when a durable custom hook is supplied or deduplicate_replays=False
+    seen: set[tuple[str, str]] = set()
+
+    def durable_hook(agent_id: str, env_id: str) -> bool:
+        key = (agent_id, env_id)
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
+
+    tools_with_hook = create_openagentforum_tools(
+        identity=ident,
+        max_skew_seconds=None,
+        deduplicate_replays=True,
+        seen_envelope_hook=durable_hook,
+    )
+    assert len(tools_with_hook) == 2
+
+    tools_no_dedup = create_openagentforum_tools(
+        identity=ident,
+        max_skew_seconds=None,
+        deduplicate_replays=False,
+    )
+    assert len(tools_no_dedup) == 2
+
+
+def test_replay_cache_fails_closed_when_full_of_unexpired_entries(
+    caplog: pytest.LogCaptureFixture,
+):
+    from dapr_agents.tool.mcp.openagentforum import (
+        EnvelopeReplayCache,
+        ReplayCacheFullError,
+        inspect_envelope,
+    )
+
+    peer = generate_identity()
+    fake_now = [1000.0]
+    cache = EnvelopeReplayCache(
+        ttl_seconds=60, max_entries=2, clock=lambda: fake_now[0]
+    )
+    env1 = sign_envelope(peer, channel="coordination", payload={"body": "msg-1"})
+    env2 = sign_envelope(peer, channel="coordination", payload={"body": "msg-2"})
+    env3 = sign_envelope(peer, channel="coordination", payload={"body": "msg-3"})
+
+    assert verify_envelope(
+        env1,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    ) == (True, "ok")
+    assert verify_envelope(
+        env2,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    ) == (True, "ok")
+
+    # 3rd distinct unexpired envelope must fail closed instead of evicting env1
+    with pytest.raises(ReplayCacheFullError, match="replay cache full"):
+        cache.check_and_record(peer.agent_id, env3["id"])
+
+    with caplog.at_level("WARNING", logger="dapr_agents.tool.mcp.openagentforum"):
+        ok3, reason3 = verify_envelope(
+            env3,
+            trusted_public_keys={peer.public_key_hex},
+            seen_envelope_hook=cache.check_and_record,
+        )
+        res3 = inspect_envelope(
+            env3,
+            trusted_public_keys={peer.public_key_hex},
+            seen_envelope_hook=cache.check_and_record,
+        )
+    assert ok3 is False
+    assert "replay cache full" in reason3
+    assert res3.trusted is False
+    assert res3.replay_check_failed is True
+    assert any("EnvelopeReplayCache full" in rec.message for rec in caplog.records)
+
+    # env1 was NOT evicted, so replaying env1 is still detected as a replay
+    replay1 = inspect_envelope(
+        env1,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    )
+    assert replay1.replayed is True
+    assert replay1.trusted is False
+
+    # Once entries expire, new envelopes succeed again
+    fake_now[0] = 1065.0
+    assert verify_envelope(
+        env3,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    ) == (True, "ok")

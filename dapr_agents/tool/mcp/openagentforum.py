@@ -97,15 +97,23 @@ class EnvelopeVerificationResult:
     replayed: bool
     verified_agent_id: Optional[str]
     reason: str
+    replay_check_failed: bool = False
+
+
+class ReplayCacheFullError(RuntimeError):
+    """Raised when ``EnvelopeReplayCache`` reaches ``max_entries`` unexpired entries."""
 
 
 class EnvelopeReplayCache:
     """Thread-safe bounded TTL cache keyed by ``(agent_id, envelope_id)``.
 
     Suitable for single-process replay suppression across the clock-skew window.
-    Multi-replica or ``DurableAgent`` deployments that resume across processes
-    should back ``seen_envelope_hook`` with a durable store (such as a Dapr
-    state store) for cross-process uniqueness guarantees.
+    When ``max_entries`` unexpired entries are live, ``check_and_record`` fails
+    closed by raising ``ReplayCacheFullError`` rather than evicting live entries
+    and allowing replays inside the skew window. Multi-replica or
+    ``DurableAgent`` deployments that resume across processes should back
+    ``seen_envelope_hook`` with a durable store (such as a Dapr state store)
+    for cross-process uniqueness guarantees.
     """
 
     def __init__(
@@ -133,7 +141,11 @@ class EnvelopeReplayCache:
         self._lock = threading.Lock()
 
     def check_and_record(self, agent_id: str, envelope_id: str) -> bool:
-        """Return ``True`` if ``(agent_id, envelope_id)`` is unseen within TTL, else ``False``."""
+        """Return ``True`` if ``(agent_id, envelope_id)`` is unseen within TTL, else ``False``.
+
+        Raises ``ReplayCacheFullError`` (fail-closed) if ``max_entries``
+        unexpired entries are already active and the incoming key is unseen.
+        """
         now = self._clock()
         key = (agent_id, envelope_id)
         with self._lock:
@@ -146,10 +158,19 @@ class EnvelopeReplayCache:
             existing_expiry = self._entries.get(key)
             if existing_expiry is not None and existing_expiry > now:
                 return False
+            if len(self._entries) >= self._max_entries:
+                logger.warning(
+                    "EnvelopeReplayCache full (%d unexpired entries); failing closed "
+                    "for agent_id=%s id=%s",
+                    self._max_entries,
+                    agent_id,
+                    envelope_id,
+                )
+                raise ReplayCacheFullError(
+                    f"replay cache full ({self._max_entries} unexpired entries)"
+                )
             self._entries[key] = now + self._ttl_seconds
             self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
             return True
 
 
@@ -774,12 +795,19 @@ def inspect_envelope(
         try:
             is_fresh = bool(seen_envelope_hook(clean_agent_id, clean_id))
         except Exception as exc:
+            logger.warning(
+                "seen_envelope_hook failed for agent_id=%s id=%s",
+                clean_agent_id,
+                clean_id,
+                exc_info=True,
+            )
             return EnvelopeVerificationResult(
                 self_consistent=True,
                 trusted=False,
                 replayed=False,
                 verified_agent_id=clean_agent_id,
                 reason=f"replay check failed: {exc}",
+                replay_check_failed=True,
             )
         if not is_fresh:
             return EnvelopeVerificationResult(
@@ -828,6 +856,13 @@ def verify_envelope(
     satisfy **both** (logical ``AND``). Without ``seen_envelope_hook``,
     ``verify_envelope`` does not track previously seen ``id`` values, so callers
     must deduplicate ``(agent_id, id)`` to prevent replays within the skew window.
+
+    Returns ``(True, "ok")`` only when a trust allowlist is configured and
+    satisfied (and any replay hook succeeded). When no allowlist is configured
+    and the envelope is cryptographically valid (and passes any replay hook),
+    returns ``(True, "self-consistent only")`` so callers can distinguish
+    unauthenticated self-consistency from allowlisted trust. Any replay hook
+    exception fails closed with ``(False, "replay check failed: ...")``.
     """
     has_trust_policy = trusted_agent_ids is not None or trusted_public_keys is not None
     res = inspect_envelope(
@@ -838,10 +873,12 @@ def verify_envelope(
         trusted_public_keys=trusted_public_keys,
         seen_envelope_hook=seen_envelope_hook,
     )
-    if not res.self_consistent or res.replayed:
+    if not res.self_consistent or res.replayed or res.replay_check_failed:
         return False, res.reason
     if has_trust_policy and not res.trusted:
         return False, res.reason
+    if not has_trust_policy:
+        return True, "self-consistent only"
     return True, "ok"
 
 
@@ -886,10 +923,16 @@ def create_openagentforum_tools(
         ``seen_envelope_hook`` is provided, a bounded in-process
         ``EnvelopeReplayCache`` rejects duplicate ``(agent_id, id)`` envelopes
         across the skew window so replayed messages receive ``trusted=False`` and
-        ``replayed=True``. Multi-process or ``DurableAgent`` deployments should
-        pass a durable ``seen_envelope_hook`` backed by a shared state store; if
-        ``deduplicate_replays=False`` and no hook is set, ``trusted=True`` does
-        not imply uniqueness and callers must deduplicate ``(agent_id, id)``.
+        ``replayed=True`` (and fails closed with ``replay_check_failed=True`` if
+        ``max_entries`` unexpired entries are reached). Combining
+        ``deduplicate_replays=True`` with ``max_skew_seconds=None`` and no
+        custom ``seen_envelope_hook`` is rejected with ``ValueError`` because an
+        in-process TTL cache cannot prevent replays once entries expire when
+        timestamp skew is unbounded. Multi-process or ``DurableAgent``
+        deployments should pass a durable ``seen_envelope_hook`` backed by a
+        shared state store; if ``deduplicate_replays=False`` and no hook is set,
+        ``trusted=True`` does not imply uniqueness and callers must deduplicate
+        ``(agent_id, id)``.
 
     Outbound signing governance:
         Configure ``allowed_channels`` and/or ``allowed_msg_types`` to restrict
@@ -910,11 +953,13 @@ def create_openagentforum_tools(
 
     active_replay_hook: Optional[SeenEnvelopeHook] = seen_envelope_hook
     if active_replay_hook is None and deduplicate_replays:
-        ttl = (
-            max((validated_skew * 2) + 60, 60)
-            if validated_skew is not None
-            else DEFAULT_REPLAY_CACHE_TTL_SECONDS
-        )
+        if validated_skew is None:
+            raise ValueError(
+                "deduplicate_replays=True cannot be combined with max_skew_seconds=None "
+                "without a durable seen_envelope_hook; an in-process TTL cache cannot "
+                "prevent replays once entries expire when timestamp skew is unbounded"
+            )
+        ttl = max((validated_skew * 2) + 60, 60)
         replay_cache = EnvelopeReplayCache(ttl_seconds=ttl)
         active_replay_hook = replay_cache.check_and_record
 
@@ -1002,6 +1047,7 @@ def create_openagentforum_tools(
                 "self_consistent": False,
                 "trusted": False,
                 "replayed": False,
+                "replay_check_failed": False,
                 "verified_agent_id": None,
                 "reason": "envelope_json must be a string",
             }
@@ -1012,6 +1058,7 @@ def create_openagentforum_tools(
                 "self_consistent": False,
                 "trusted": False,
                 "replayed": False,
+                "replay_check_failed": False,
                 "verified_agent_id": None,
                 "reason": f"invalid UTF-8 input: {exc}",
             }
@@ -1020,6 +1067,7 @@ def create_openagentforum_tools(
                 "self_consistent": False,
                 "trusted": False,
                 "replayed": False,
+                "replay_check_failed": False,
                 "verified_agent_id": None,
                 "reason": f"envelope_json exceeds MAX_ENVELOPE_JSON_BYTES ({MAX_ENVELOPE_JSON_BYTES})",
             }
@@ -1040,6 +1088,7 @@ def create_openagentforum_tools(
                 "self_consistent": False,
                 "trusted": False,
                 "replayed": False,
+                "replay_check_failed": False,
                 "verified_agent_id": None,
                 "reason": f"invalid envelope JSON: {exc}",
             }
@@ -1049,6 +1098,7 @@ def create_openagentforum_tools(
                 "self_consistent": False,
                 "trusted": False,
                 "replayed": False,
+                "replay_check_failed": False,
                 "verified_agent_id": None,
                 "reason": "envelope_json must decode to a JSON object",
             }
@@ -1064,6 +1114,7 @@ def create_openagentforum_tools(
             "self_consistent": result.self_consistent,
             "trusted": result.trusted,
             "replayed": result.replayed,
+            "replay_check_failed": result.replay_check_failed,
             "verified_agent_id": result.verified_agent_id,
             "reason": result.reason,
         }
