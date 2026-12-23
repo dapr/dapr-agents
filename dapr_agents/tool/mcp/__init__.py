@@ -13,10 +13,6 @@
 
 from .client import MCPClient
 from .dapr_workflow_client import mcp_tool_def_to_workflow_tool
-from .openagentforum import (
-    create_openagentforum_tools,
-    openagentforum_stdio_params,
-)
 from .prompt import convert_prompt_message
 from .transport import (
     start_sse_session,
@@ -27,13 +23,18 @@ from .transport import (
 )
 
 
-def __getattr__(name):
+def __getattr__(name: str):
     # Lazy re-export so the DeprecationWarning in .schema only fires when the
-    # deprecated symbol is actually accessed, not on every package import.
+    # deprecated symbol is actually accessed, and optional OpenAgentForum Ed25519
+    # helpers do not pull cryptography at package import time.
     if name == "create_pydantic_model_from_schema":
         from .schema import create_pydantic_model_from_schema
 
         return create_pydantic_model_from_schema
+    if name in ("openagentforum_stdio_params", "create_openagentforum_tools"):
+        from . import openagentforum
+
+        return getattr(openagentforum, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
