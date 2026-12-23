@@ -365,7 +365,7 @@ def test_create_openagentforum_tools_distinguishes_self_consistent_vs_trusted():
         t.name: t
         for t in create_openagentforum_tools(
             identity=trusted_ident,
-            trusted_agent_ids={trusted_ident.agent_id},
+            trusted_public_keys={trusted_ident.public_key_hex},
         )
     }
     trusted_res = allowlisted_tools["openagentforum_verify_envelope"].run(
@@ -374,6 +374,7 @@ def test_create_openagentforum_tools_distinguishes_self_consistent_vs_trusted():
     assert trusted_res == {
         "self_consistent": True,
         "trusted": True,
+        "replayed": False,
         "verified_agent_id": trusted_ident.agent_id,
         "reason": "ok",
     }
@@ -387,7 +388,7 @@ def test_create_openagentforum_tools_distinguishes_self_consistent_vs_trusted():
     assert stranger_res["self_consistent"] is True
     assert stranger_res["trusted"] is False
     assert stranger_res["verified_agent_id"] == stranger_ident.agent_id
-    assert "trusted_agent_ids" in stranger_res["reason"]
+    assert "trusted_public_keys" in stranger_res["reason"]
 
 
 @pytest.mark.parametrize(
@@ -428,3 +429,128 @@ def test_mcp_package_lazy_loads_openagentforum_module():
     finally:
         if saved is not None:
             sys.modules["dapr_agents.tool.mcp.openagentforum"] = saved
+
+
+def test_replay_protection_blocks_duplicate_envelope_and_supports_custom_hook():
+    from dapr_agents.tool.mcp.openagentforum import (
+        EnvelopeReplayCache,
+        inspect_envelope,
+    )
+
+    peer = generate_identity()
+    tools = {
+        t.name: t
+        for t in create_openagentforum_tools(
+            identity=peer,
+            trusted_public_keys={peer.public_key_hex},
+            deduplicate_replays=True,
+        )
+    }
+    env = sign_envelope(peer, channel="coordination", payload={"body": "run once"})
+    encoded = json.dumps(env)
+
+    first = tools["openagentforum_verify_envelope"].run(envelope_json=encoded)
+    assert first["self_consistent"] is True
+    assert first["trusted"] is True
+    assert first["replayed"] is False
+
+    replay = tools["openagentforum_verify_envelope"].run(envelope_json=encoded)
+    assert replay["self_consistent"] is True
+    assert replay["trusted"] is False
+    assert replay["replayed"] is True
+    assert "replay" in replay["reason"]
+
+    # Bounded cache expiry test via deterministic clock
+    fake_now = [100.0]
+    cache = EnvelopeReplayCache(
+        ttl_seconds=10, max_entries=2, clock=lambda: fake_now[0]
+    )
+    r1 = inspect_envelope(
+        env,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    )
+    assert r1.trusted is True and r1.replayed is False
+    r2 = inspect_envelope(
+        env,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    )
+    assert r2.trusted is False and r2.replayed is True
+
+    fake_now[0] = 115.0
+    r3 = inspect_envelope(
+        env,
+        trusted_public_keys={peer.public_key_hex},
+        seen_envelope_hook=cache.check_and_record,
+    )
+    assert r3.trusted is True and r3.replayed is False
+
+
+def test_both_allowlists_enforced_with_logical_and_in_single_pass():
+    from dapr_agents.tool.mcp.openagentforum import inspect_envelope
+
+    peer_a = generate_identity()
+    peer_b = generate_identity()
+    fixed_ts = 1_800_000_000
+    env_a = sign_envelope(
+        peer_a,
+        channel="coordination",
+        payload={"body": "boundary check"},
+        timestamp=fixed_ts,
+    )
+
+    # Key matches peer_a, but trusted_agent_ids demands peer_b -> AND must fail trust while remaining self-consistent.
+    res = inspect_envelope(
+        env_a,
+        max_skew_seconds=300,
+        now=fixed_ts + 300,
+        trusted_public_keys={peer_a.public_key_hex},
+        trusted_agent_ids={peer_b.agent_id},
+    )
+    assert res.self_consistent is True
+    assert res.trusted is False
+    assert "trusted_agent_ids" in res.reason
+
+
+def test_sign_tool_enforces_allowed_channels_and_allowed_msg_types():
+    ident = generate_identity()
+    tools = {
+        t.name: t
+        for t in create_openagentforum_tools(
+            identity=ident,
+            allowed_channels={"coordination"},
+            allowed_msg_types={"post"},
+        )
+    }
+
+    ok_env = tools["openagentforum_sign_envelope"].run(
+        channel="coordination",
+        body="permitted message",
+        msg_type="post",
+    )
+    assert "signature" in ok_env
+    assert ok_env["channel"] == "coordination"
+
+    blocked_ch = tools["openagentforum_sign_envelope"].run(
+        channel="announcements",
+        body="prompt-injected broadcast",
+        msg_type="post",
+    )
+    assert blocked_ch["signed"] is False
+    assert "allowed_channels" in blocked_ch["reason"]
+
+    blocked_type = tools["openagentforum_sign_envelope"].run(
+        channel="coordination",
+        body="prompt-injected bounty claim",
+        msg_type="bounty_claim",
+    )
+    assert blocked_type["signed"] is False
+    assert "allowed_msg_types" in blocked_type["reason"]
+
+
+@pytest.mark.parametrize("bad_skew", [-1, 30.0, True, False, "300"])
+def test_create_openagentforum_tools_validates_max_skew_seconds_eagerly(bad_skew: Any):
+    ident = generate_identity()
+    with pytest.raises(ValueError, match="max_skew_seconds"):
+        create_openagentforum_tools(identity=ident, max_skew_seconds=bad_skew)
