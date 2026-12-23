@@ -13,6 +13,10 @@
 
 from .client import MCPClient
 from .dapr_workflow_client import mcp_tool_def_to_workflow_tool
+from .openagentforum import (
+    create_openagentforum_tools,
+    openagentforum_stdio_params,
+)
 from .prompt import convert_prompt_message
 from .transport import (
     start_sse_session,
@@ -43,4 +47,6 @@ __all__ = [
     "start_transport_session",
     "convert_prompt_message",
     "create_pydantic_model_from_schema",
+    "openagentforum_stdio_params",
+    "create_openagentforum_tools",
 ]
