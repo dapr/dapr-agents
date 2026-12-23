@@ -131,17 +131,17 @@ curl -X POST http://localhost:8001/agent/run \
 
 ### Connecting to a Remote Streamable HTTP MCP Server
 
-`remote_agent.py` pairs with the local `server.py` by default (`http://localhost:8000/mcp/`), and also lets you pass any remote Streamable HTTP MCP endpoint via `--url` or `MCP_SERVER_URL`. For example, you can test against the public [battle.training](https://battle.training) MCP endpoint (`https://api.battle.training/mcp`), which exposes arena tools (seasons, ladders, rules, matches) without authentication at the time of writing.
+`remote_agent.py` pairs with the local `server.py` by default (`http://localhost:8000/mcp/`), and also lets you pass any remote Streamable HTTP MCP endpoint via `--url` or `MCP_SERVER_URL`. Start the weather server as shown above. To use your own deployment, replace the URL below with its Streamable HTTP endpoint. The example does not configure authentication headers.
 
 > **Security note:** Tool descriptions and tool outputs returned by any third-party remote MCP server are untrusted input to the LLM. Review the tools a remote server exposes before connecting an agent with write permissions or state side effects.
 
-1. Inspect the tools exposed by a remote endpoint without needing `OPENAI_API_KEY` or a local server:
+1. Inspect the tools exposed by the weather server without needing `OPENAI_API_KEY`:
 
 ```bash
-uv run python remote_agent.py --url https://api.battle.training/mcp --server-name battle_training --list-tools
+uv run python remote_agent.py --url http://localhost:8000/mcp/ --server-name weather --list-tools
 ```
 
-2. Run the `DurableAgent` against a remote MCP server (if you override `--port`, update `--app-port` to match):
+2. Run the `DurableAgent` against the same server (if you override `--port`, update `--app-port` to match):
 
 ```bash
 temp_resources_folder=$(../resolve_env_templates.py ./components)
@@ -149,7 +149,7 @@ dapr run \
   --app-id remoteappmcp-http \
   --app-port 8001 \
   --resources-path "$temp_resources_folder" \
-  -- python remote_agent.py --url https://api.battle.training/mcp --server-name battle_training --port 8001
+  -- python remote_agent.py --url http://localhost:8000/mcp/ --server-name weather --port 8001
 rm -rf "$temp_resources_folder"
 ```
 
@@ -158,7 +158,7 @@ rm -rf "$temp_resources_folder"
 ```bash
 curl -X POST http://localhost:8001/agent/run \
   -H "Content-Type: application/json" \
-  -d '{"task": "Show the current battle.training ladder top 5 and summarize the rules."}'
+  -d '{"task": "What is the weather in New York?"}'
 ```
 
 ## Key Concepts
