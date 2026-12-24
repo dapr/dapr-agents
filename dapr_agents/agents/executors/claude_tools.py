@@ -32,9 +32,20 @@ import inspect
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Deque, Dict, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
+from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource
 
 from dapr_agents.agents.executors.event import (
     ToolCallDecision,
@@ -51,6 +62,7 @@ from dapr_agents.hooks import (
     ToolHookContext,
 )
 from dapr_agents.tool.base import AgentTool
+from dapr_agents.tool.utils.serialization import serialize_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +82,60 @@ def _args_key(args: Mapping[str, Any]) -> str:
     return json.dumps(dict(args), sort_keys=True, default=str)
 
 
-def _result_text(result: Any) -> str:
-    if isinstance(result, str):
-        return result
-    try:
-        return json.dumps(result, default=str)
-    except (TypeError, ValueError):
-        return str(result)
+def _text_block(text: str) -> Dict[str, Any]:
+    return {"type": "text", "text": text}
+
+
+def _content_block(block: Any) -> Dict[str, Any]:
+    """Convert an MCP content block, naming the kinds the SDK would drop."""
+    unsupported = None
+    if block.type == "audio":
+        unsupported = block.mimeType
+    elif isinstance(block, EmbeddedResource) and isinstance(
+        block.resource, BlobResourceContents
+    ):
+        unsupported = block.resource.mimeType or "binary"
+    if unsupported:
+        return _text_block(f"[{block.type} content ({unsupported}) is not supported]")
+    return block.model_dump(mode="json", exclude_none=True)
+
+
+def _json_key(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
+def _repeats_text(structured: Dict[str, Any], texts: List[str]) -> bool:
+    """Whether ``texts`` already carry ``structured``, as MCP servers should do."""
+    forms: List[Any] = [structured]
+    if set(structured) == {"result"}:
+        # Results that are not objects are wrapped as {"result": ...}.
+        forms.append(structured["result"])
+    parsed: List[Any] = []
+    for text in texts:
+        try:
+            parsed.append(json.loads(text))
+        except ValueError:
+            parsed.append(text)
+    # Compared as JSON because True == 1 in Python.
+    carried = {_json_key(value) for value in (texts, parsed, *texts, *parsed)}
+    return any(_json_key(form) in carried for form in forms)
+
+
+def _tool_output(result: Any) -> Dict[str, Any]:
+    """Convert a tool's return value to the result dict of an SDK tool handler."""
+    if not isinstance(result, CallToolResult):
+        return {"content": [_text_block(serialize_tool_result(result))]}
+    content = [_content_block(block) for block in result.content]
+    structured = result.structuredContent
+    if structured is not None:
+        texts = [block["text"] for block in content if block["type"] == "text"]
+        # An empty object adds nothing to text, but alone it is the result.
+        if not texts or (structured and not _repeats_text(structured, texts)):
+            content.append(_text_block(json.dumps(structured)))
+    output: Dict[str, Any] = {"content": content}
+    if result.isError:
+        output["is_error"] = True
+    return output
 
 
 SkipLookup = Callable[[str, Mapping[str, Any]], Optional[str]]
@@ -88,7 +147,7 @@ def _to_sdk_tool(
     async def handler(args: Dict[str, Any]) -> Dict[str, Any]:
         recorded = skipped(agent_tool.name, args or {}) if skipped else None
         if recorded is not None:
-            return {"content": [{"type": "text", "text": recorded}]}
+            return {"content": [_text_block(recorded)]}
         try:
             if agent_tool._is_async:
                 result = await agent_tool.arun(**(args or {}))
@@ -99,8 +158,8 @@ def _to_sdk_tool(
                 result = await asyncio.to_thread(agent_tool.run, **(args or {}))
         except Exception as exc:  # noqa: BLE001 - reported to the model
             logger.warning("Tool %s failed: %s", agent_tool.name, exc)
-            return {"content": [{"type": "text", "text": str(exc)}], "is_error": True}
-        return {"content": [{"type": "text", "text": _result_text(result)}]}
+            return {"content": [_text_block(str(exc))], "is_error": True}
+        return _tool_output(result)
 
     return SdkMcpTool(
         name=agent_tool.name,
@@ -272,7 +331,7 @@ class ToolGate:
         if isinstance(outcome, Skip) and self._is_bound(tool_name):
             key = (name, _args_key(context.payload))
             self._skipped.setdefault(key, collections.deque()).append(
-                _result_text(outcome.result)
+                serialize_tool_result(outcome.result)
             )
             return _allow()
         output = self._to_output(call_id, outcome)
@@ -306,7 +365,7 @@ class ToolGate:
         if isinstance(decision, Deny):
             return _deny(decision.reason or "Blocked by policy")
         if isinstance(decision, Skip):
-            return _deny(f"Skipped by policy: {_result_text(decision.result)}")
+            return _deny(f"Skipped by policy: {serialize_tool_result(decision.result)}")
         if isinstance(decision, Mutate) and decision.payload is not None:
             return _allow(dict(decision.payload))
         return {}

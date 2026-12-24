@@ -14,9 +14,23 @@
 """Tests for the dapr-agents tool bridge and the PreToolUse approval gate."""
 
 import asyncio
+import json
 import threading
 
 import pytest
+from mcp.types import (
+    AudioContent,
+    BlobResourceContents,
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    EmbeddedResource,
+    ImageContent,
+    ResourceLink,
+    TextContent,
+    TextResourceContents,
+)
+from pydantic import BaseModel
 
 pytest.importorskip("claude_agent_sdk")
 
@@ -130,6 +144,158 @@ class TestToolServer:
         outs = await asyncio.gather(handler({"n": 1}), handler({"n": 2}))
         assert [out.get("is_error") for out in outs] == [None, None]
         assert [out["content"][0]["text"] for out in outs] == ["1", "2"]
+
+
+async def _call_as_claude(result) -> CallToolResult:
+    """Call a tool returning ``result`` through the SDK server Claude talks to."""
+
+    async def _run():
+        return result
+
+    remote = AgentTool(name="remote", description="Remote tool.", func=_run)
+    server = build_tool_server("dapr", [remote])["instance"]
+    request = CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name="remote", arguments={}),
+    )
+    return (await server.request_handlers[CallToolRequest](request)).root
+
+
+def _text(text: str) -> TextContent:
+    return TextContent(type="text", text=text)
+
+
+class TestMcpToolResults:
+    """Tools from an MCP client return a ``CallToolResult``, not plain data."""
+
+    async def test_text_reaches_claude_as_is(self):
+        out = await _call_as_claude(CallToolResult(content=[_text("a"), _text("b")]))
+        assert [block.text for block in out.content] == ["a", "b"]
+        assert out.isError is False
+
+    async def test_failed_call_is_reported_as_an_error(self):
+        out = await _call_as_claude(
+            CallToolResult(content=[_text("order not found")], isError=True)
+        )
+        assert out.isError is True
+        assert [block.text for block in out.content] == ["order not found"]
+
+    async def test_image_stays_an_image(self):
+        image = ImageContent(type="image", data="iVBORw==", mimeType="image/png")
+        out = await _call_as_claude(CallToolResult(content=[image]))
+        assert [(b.type, b.data, b.mimeType) for b in out.content] == [
+            ("image", "iVBORw==", "image/png")
+        ]
+
+    async def test_content_claude_cannot_read_is_named(self):
+        audio = AudioContent(type="audio", data="UklGRg==", mimeType="audio/wav")
+        out = await _call_as_claude(CallToolResult(content=[audio]))
+        assert [block.text for block in out.content] == [
+            "[audio content (audio/wav) is not supported]"
+        ]
+
+    @pytest.mark.parametrize(
+        "block, expected",
+        [
+            (
+                EmbeddedResource(
+                    type="resource",
+                    resource=TextResourceContents(uri="file:///a.txt", text="notes"),
+                ),
+                "notes",
+            ),
+            (
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri="file:///a.pdf", blob="JVBERg==", mimeType="application/pdf"
+                    ),
+                ),
+                "[resource content (application/pdf) is not supported]",
+            ),
+            (
+                ResourceLink(
+                    type="resource_link",
+                    name="report",
+                    uri="file:///r.txt",
+                    description="Monthly report",
+                ),
+                "report\nfile:///r.txt\nMonthly report",
+            ),
+        ],
+        ids=["text-resource", "blob-resource", "resource-link"],
+    )
+    async def test_resources_reach_claude_as_text(self, block, expected):
+        out = await _call_as_claude(CallToolResult(content=[block]))
+        assert [(b.type, b.text) for b in out.content] == [("text", expected)]
+
+    async def test_structured_content_is_added_when_text_lacks_it(self):
+        out = await _call_as_claude(
+            CallToolResult(
+                content=[_text("Found 1 order")], structuredContent={"ids": [7]}
+            )
+        )
+        assert [block.text for block in out.content] == [
+            "Found 1 order",
+            '{"ids": [7]}',
+        ]
+
+    @pytest.mark.parametrize(
+        "texts, structured",
+        [
+            (['{"ids": [7]}'], {"ids": [7]}),
+            # Servers wrap results that are not objects as {"result": ...}.
+            (["shipped"], {"result": "shipped"}),
+            (["7"], {"result": 7}),
+            (["a", "b"], {"result": ["a", "b"]}),
+            (['{"id": 1}', '{"id": 2}'], {"result": [{"id": 1}, {"id": 2}]}),
+            # An object whose only key is "result" is sent as it is.
+            (['{"result": "shipped"}'], {"result": "shipped"}),
+        ],
+    )
+    async def test_structured_content_is_not_repeated(self, texts, structured):
+        out = await _call_as_claude(
+            CallToolResult(
+                content=[_text(t) for t in texts], structuredContent=structured
+            )
+        )
+        assert [block.text for block in out.content] == texts
+
+    async def test_structured_content_of_another_type_is_not_a_repeat(self):
+        out = await _call_as_claude(
+            CallToolResult(content=[_text("1")], structuredContent={"result": True})
+        )
+        assert [block.text for block in out.content] == ["1", '{"result": true}']
+
+    @pytest.mark.parametrize("structured", [{"result": []}, {}])
+    @pytest.mark.parametrize(
+        "content",
+        [[], [ImageContent(type="image", data="iVBORw==", mimeType="image/png")]],
+        ids=["no-content", "image-only"],
+    )
+    async def test_empty_structured_result_is_not_lost(self, content, structured):
+        out = await _call_as_claude(
+            CallToolResult(content=content, structuredContent=structured)
+        )
+        assert len(out.content) == len(content) + 1
+        assert out.content[-1].text == json.dumps(structured)
+
+    async def test_empty_object_is_not_added_to_text(self):
+        # AgentTool.from_mcp and from_toolbox set {} on every successful result.
+        out = await _call_as_claude(
+            CallToolResult(content=[_text("sunny")], structuredContent={})
+        )
+        assert [block.text for block in out.content] == ["sunny"]
+
+
+class Flight(BaseModel):
+    airline: str
+    price: float
+
+
+async def test_pydantic_results_are_serialized_as_json():
+    out = await _call_as_claude([Flight(airline="SkyHigh", price=450.0)])
+    assert json.loads(out.content[0].text) == [{"airline": "SkyHigh", "price": 450.0}]
 
 
 class TestToolGate:
