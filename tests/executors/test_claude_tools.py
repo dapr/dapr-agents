@@ -267,17 +267,25 @@ class TestMcpToolResults:
         )
         assert [block.text for block in out.content] == ["1", '{"result": true}']
 
+    @pytest.mark.parametrize("structured", [{"result": []}, {}])
     @pytest.mark.parametrize(
         "content",
         [[], [ImageContent(type="image", data="iVBORw==", mimeType="image/png")]],
         ids=["no-content", "image-only"],
     )
-    async def test_empty_structured_result_is_not_lost(self, content):
+    async def test_empty_structured_result_is_not_lost(self, content, structured):
         out = await _call_as_claude(
-            CallToolResult(content=content, structuredContent={"result": []})
+            CallToolResult(content=content, structuredContent=structured)
         )
         assert len(out.content) == len(content) + 1
-        assert out.content[-1].text == '{"result": []}'
+        assert out.content[-1].text == json.dumps(structured)
+
+    async def test_empty_object_is_not_added_to_text(self):
+        # AgentTool.from_mcp and from_toolbox set {} on every successful result.
+        out = await _call_as_claude(
+            CallToolResult(content=[_text("sunny")], structuredContent={})
+        )
+        assert [block.text for block in out.content] == ["sunny"]
 
 
 class Flight(BaseModel):

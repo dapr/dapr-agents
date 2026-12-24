@@ -127,9 +127,10 @@ def _tool_output(result: Any) -> Dict[str, Any]:
         return {"content": [_text_block(serialize_tool_result(result))]}
     content = [_content_block(block) for block in result.content]
     structured = result.structuredContent
-    if structured:
+    if structured is not None:
         texts = [block["text"] for block in content if block["type"] == "text"]
-        if not texts or not _repeats_text(structured, texts):
+        # An empty object adds nothing to text, but alone it is the result.
+        if not texts or (structured and not _repeats_text(structured, texts)):
             content.append(_text_block(json.dumps(structured)))
     output: Dict[str, Any] = {"content": content}
     if result.isError:
