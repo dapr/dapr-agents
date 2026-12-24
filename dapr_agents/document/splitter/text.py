@@ -32,7 +32,8 @@ class TextSplitter(SplitterBase):
         Steps:
         1. Adjusts the effective chunk size to account for metadata space.
         2. If the text is smaller than the adjusted chunk size, returns it as a single chunk.
-        3. Splits text adaptively using primary and fallback methods.
+        3. Splits text adaptively using primary and fallback methods, then breaks down
+           any split that is still larger than the adjusted chunk size.
         4. Merges smaller chunks into valid sizes while maintaining overlap.
 
         Args:
@@ -53,7 +54,11 @@ class TextSplitter(SplitterBase):
             return [text]
 
         # Step 3: Use adaptive splitting strategy
-        chunks = self._split_adaptively(text)
+        chunks = [
+            piece
+            for split in self._split_adaptively(text)
+            for piece in self._split_oversized(split, effective_chunk_size)
+        ]
         logger.debug(f"Initial split into {len(chunks)} chunks.")
 
         # Step 4: Merge smaller chunks into valid sizes with overlap

@@ -11,6 +11,11 @@
 # limitations under the License.
 #
 
+import re
+
+import pytest
+
+from dapr_agents.document.splitter import base
 from dapr_agents.document.splitter.text import TextSplitter
 from dapr_agents.types.document import Document
 
@@ -179,3 +184,134 @@ def test_split_documents_does_not_jump_backwards_on_duplicate_phrases():
     assert chunks[2].metadata["end_index"] == source.find("repeated text") + len(
         "repeated text"
     )
+
+
+def test_split_breaks_down_paragraphs_larger_than_chunk_size():
+    """Long paragraphs must be split further, not returned as oversized chunks."""
+    paragraphs = [
+        " ".join(f"p{number}w{word}" for word in range(300)) for number in range(3)
+    ]
+    text = "\n\n".join(paragraphs)
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
+def test_split_breaks_down_text_without_separators():
+    text = "x" * 950 + "\n\n" + "y" * 950
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
+def test_split_respects_custom_sizing_function():
+    """Sizes measured in something other than characters are respected too."""
+
+    def count_tokens(text: str) -> int:
+        return -(-len(text) // 4)
+
+    text = "x" * 950 + "\n\n" + "word " * 200
+    splitter = TextSplitter(
+        chunk_size=50, chunk_overlap=0, chunk_size_function=count_tokens
+    )
+
+    chunks = splitter.split(text)
+
+    assert max(count_tokens(chunk) for chunk in chunks) <= 50
+    assert "".join(chunks) == text
+
+
+def test_split_overlap_does_not_exceed_chunk_size():
+    text = "a" * 148 + "\n\n" + "b" * 298 + "\n\n" + "c" * 98
+    splitter = TextSplitter(chunk_size=400, chunk_overlap=200)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 400
+    for letter, count in (("a", 148), ("b", 298), ("c", 98)):
+        assert any(letter * count in chunk for chunk in chunks)
+
+
+def test_split_documents_keeps_source_offsets_for_oversized_paragraphs():
+    text = "\n\n".join(
+        " ".join(f"p{number}w{word}" for word in range(300)) for number in range(2)
+    )
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=50)
+
+    chunks = splitter.split_documents([Document(text=text, metadata={})])
+
+    for chunk in chunks:
+        start, end = chunk.metadata["start_index"], chunk.metadata["end_index"]
+        assert text[start:end] == chunk.text
+
+
+@pytest.mark.parametrize("nltk_available", [True, False])
+def test_split_keeps_sentences_whole_with_custom_separators(
+    monkeypatch, nltk_available
+):
+    """Sentences are not cut in the middle, and the text between them is kept."""
+
+    def tokenize_dropping_whitespace(text: str) -> list[str]:
+        return re.split(r"(?<=\.)\s+", text.strip())
+
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", nltk_available)
+    monkeypatch.setattr(base, "sent_tokenize", tokenize_dropping_whitespace)
+    paragraphs = [
+        "  ".join(f"Sentence {number} of part {part}." for number in range(40))
+        for part in range(2)
+    ]
+    text = "\n\n".join(paragraphs)
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0, fallback_separators=[])
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+    assert all(chunk.rstrip().endswith(".") for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    "paragraph",
+    ["x" * 950, " ".join(f"Sentence number {number}." for number in range(50))],
+    ids=["no sentences", "sentences"],
+)
+def test_split_falls_back_when_nltk_data_is_missing(monkeypatch, paragraph):
+    """NLTK can be installed without its sentence data, which raises LookupError."""
+
+    def raise_missing_data(text: str) -> list[str]:
+        raise LookupError("Resource punkt_tab not found.")
+
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", True)
+    monkeypatch.setattr(base, "sent_tokenize", raise_missing_data)
+    text = f"{paragraph}\n\n{paragraph}"
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0, fallback_separators=[])
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
+def test_split_by_length_does_not_measure_all_remaining_text():
+    """The work stays proportional to the text, even without any separator."""
+    measured = 0
+
+    def count_tokens(text: str) -> int:
+        nonlocal measured
+        measured += len(text)
+        return -(-len(text) // 4)
+
+    text = "x" * 200_000
+    splitter = TextSplitter(chunk_size=50, chunk_size_function=count_tokens)
+
+    pieces = splitter._split_by_length(text, 50)
+
+    assert "".join(pieces) == text
+    assert {len(piece) for piece in pieces} == {200}
+    assert measured < 20 * len(text)

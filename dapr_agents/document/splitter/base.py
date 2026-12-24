@@ -140,6 +140,10 @@ class SplitterBase(BaseModel, ABC):
                     overlap.insert(0, sentence)
                     overlap_size += sentence_size
 
+                # Drop the oldest overlap when it would push the new chunk over max_size
+                while overlap and overlap_size + split_size > max_size:
+                    overlap_size -= self._get_chunk_size(overlap.pop(0))
+
                 # Logging information for overlap content
                 logger.debug(f"Chunk {len(chunks)} overlap: {''.join(overlap)}")
 
@@ -187,6 +191,106 @@ class SplitterBase(BaseModel, ABC):
                 # Return non-empty chunks only
                 return [chunk for chunk in result if chunk.strip()]
         return [text.strip()]
+
+    def _split_oversized(self, text: str, max_size: int) -> List[str]:
+        """
+        Break a split that is larger than max_size into pieces that fit.
+
+        Tries each separator in order, then sentences, and cuts by length only when
+        nothing else applies. Joining the pieces gives back the original text.
+
+        Args:
+            text (str): The split to break down.
+            max_size (int): Maximum allowed size for each piece.
+
+        Returns:
+            List[str]: The pieces, or the unchanged text if it already fits.
+        """
+        if max_size <= 0 or self._get_chunk_size(text) <= max_size:
+            return [text]
+
+        for separator in filter(None, [self.separator, *self.fallback_separators]):
+            *head, tail = text.split(separator)
+            parts = [part + separator for part in head]
+            if tail:
+                parts.append(tail)
+            if len(parts) > 1:
+                break
+        else:
+            parts = self._slice_at_sentences(text)
+            if len(parts) <= 1:
+                return self._split_by_length(text, max_size)
+
+        return [
+            piece for part in parts for piece in self._split_oversized(part, max_size)
+        ]
+
+    def _slice_at_sentences(self, text: str) -> List[str]:
+        """
+        Cut text where each sentence starts, keeping everything between sentences.
+
+        Args:
+            text (str): The input text to split.
+
+        Returns:
+            List[str]: Slices that join back to the original text, or the whole text
+                as one slice if a sentence cannot be found in it.
+        """
+        try:
+            sentences = self._split_by_sentences(text)
+        except LookupError:
+            # NLTK is installed but its sentence data is not
+            sentences = self._regex_split(text)
+
+        starts = []
+        cursor = 0
+        for sentence in sentences:
+            position = text.find(sentence, cursor)
+            if position == -1:
+                return [text]
+            starts.append(position)
+            cursor = position + len(sentence)
+
+        bounds = [0, *starts[1:], len(text)]
+        return [
+            text[start:end] for start, end in zip(bounds, bounds[1:]) if start < end
+        ]
+
+    def _split_by_length(self, text: str, max_size: int) -> List[str]:
+        """
+        Cut text into the longest pieces that fit in max_size.
+
+        Args:
+            text (str): The input text to split.
+            max_size (int): Maximum allowed size for each piece.
+
+        Returns:
+            List[str]: The pieces, each at least one character long.
+        """
+        if self.chunk_size_function is len:
+            return [text[i : i + max_size] for i in range(0, len(text), max_size)]
+
+        pieces = []
+        start = 0
+        while start < len(text):
+            # Sizes may be in tokens, so search for the cut. Growing the window from
+            # max_size avoids measuring all of the remaining text for every piece.
+            remaining = len(text) - start
+            low, high = 1, min(max_size, remaining)
+            while self._get_chunk_size(text[start : start + high]) <= max_size:
+                low = high
+                if high == remaining:
+                    break
+                high = min(high * 2, remaining)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if self._get_chunk_size(text[start : start + middle]) <= max_size:
+                    low = middle
+                else:
+                    high = middle - 1
+            pieces.append(text[start : start + low])
+            start += low
+        return pieces
 
     def _split_by_sentences(self, text: str) -> List[str]:
         """
