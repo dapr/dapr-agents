@@ -11,6 +11,11 @@
 # limitations under the License.
 #
 
+import re
+
+import pytest
+
+from dapr_agents.document.splitter import base
 from dapr_agents.document.splitter.text import TextSplitter
 from dapr_agents.types.document import Document
 
@@ -244,3 +249,47 @@ def test_split_documents_keeps_source_offsets_for_oversized_paragraphs():
     for chunk in chunks:
         start, end = chunk.metadata["start_index"], chunk.metadata["end_index"]
         assert text[start:end] == chunk.text
+
+
+@pytest.mark.parametrize("nltk_available", [True, False])
+def test_split_keeps_sentences_whole_with_custom_separators(
+    monkeypatch, nltk_available
+):
+    """Sentences are not cut in the middle, and the text between them is kept."""
+
+    def tokenize_dropping_whitespace(text: str) -> list[str]:
+        return re.split(r"(?<=\.)\s+", text.strip())
+
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", nltk_available)
+    monkeypatch.setattr(base, "sent_tokenize", tokenize_dropping_whitespace)
+    paragraphs = [
+        "  ".join(f"Sentence {number} of part {part}." for number in range(40))
+        for part in range(2)
+    ]
+    text = "\n\n".join(paragraphs)
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0, fallback_separators=[])
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+    assert all(chunk.rstrip().endswith(".") for chunk in chunks)
+
+
+def test_split_by_length_does_not_measure_all_remaining_text():
+    """The work stays proportional to the text, even without any separator."""
+    measured = 0
+
+    def count_tokens(text: str) -> int:
+        nonlocal measured
+        measured += len(text)
+        return -(-len(text) // 4)
+
+    text = "x" * 200_000
+    splitter = TextSplitter(chunk_size=50, chunk_size_function=count_tokens)
+
+    pieces = splitter._split_by_length(text, 50)
+
+    assert "".join(pieces) == text
+    assert {len(piece) for piece in pieces} == {200}
+    assert measured < 20 * len(text)
