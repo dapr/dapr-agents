@@ -35,7 +35,7 @@ class MartLLMClientBase(LLMClientBase):
     api_key: Optional[str] = Field(
         default=None,
         description=(
-            "API key (from https://martllm.com/signup?ref=agent:dapr-agents&next=/dashboard/keys) for authenticating "
+            "API key (from https://martllm.com) for authenticating "
             "with the MartLLM API. If not provided, it will be sourced from the "
             "'MARTLLM_API_KEY' environment variable."
         ),
