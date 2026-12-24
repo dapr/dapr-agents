@@ -129,7 +129,7 @@ def _tool_output(result: Any) -> Dict[str, Any]:
     structured = result.structuredContent
     if structured:
         texts = [block["text"] for block in content if block["type"] == "text"]
-        if not content or not _repeats_text(structured, texts):
+        if not texts or not _repeats_text(structured, texts):
             content.append(_text_block(json.dumps(structured)))
     output: Dict[str, Any] = {"content": content}
     if result.isError:
