@@ -14,13 +14,17 @@
 import logging
 from inspect import Parameter, signature
 from typing import (
+    Annotated,
     Any,
     Callable,
     Dict,
+    NotRequired,
     Optional,
+    Required,
     Type,
     Union,
     Unpack,
+    get_args,
     get_origin,
     get_type_hints,
 )
@@ -37,15 +41,37 @@ logger = logging.getLogger(__name__)
 
 def _extras_model(value_type: Any) -> Type[BaseModel]:
     """Base model that accepts extra keys and validates their values as ``value_type``."""
-    if get_origin(value_type) is Unpack:
-        # Unpack[TypedDict] describes the keys, not the type of every value
-        value_type = Any
 
     class ExtrasModel(BaseModel):
         model_config = ConfigDict(extra="allow")
         __pydantic_extra__: Dict[str, value_type]
 
     return ExtrasModel
+
+
+def _typed_dict_fields(typed_dict: Any) -> Dict[str, Any]:
+    """Model fields for the keys that ``**kwargs: Unpack[typed_dict]`` declares."""
+    fields: Dict[str, Any] = {}
+    for key, hint in get_type_hints(typed_dict, include_extras=True).items():
+        required = key in typed_dict.__required_keys__
+        metadata: tuple = ()
+        # Models reject these qualifiers, and `from __future__ import annotations`
+        # hides them from __required_keys__
+        while (origin := get_origin(hint)) in (Annotated, Required, NotRequired):
+            hint, *extra = get_args(hint)
+            metadata = (*extra, *metadata)
+            if origin is not Annotated:
+                required = origin is Required
+        # A key that is left out stays out: None is dropped before the call
+        fields[key] = (
+            Annotated[(hint, *metadata)] if metadata else hint,
+            Field(...)
+            if required
+            else Field(
+                default=None, json_schema_extra=lambda s: s.pop("default", None)
+            ),
+        )
+    return fields
 
 
 class ToolHelper:
@@ -109,6 +135,13 @@ class ToolHelper:
         ``*args`` and ``**kwargs`` do not become fields. A function that takes
         ``**kwargs`` gets a model that allows extra keys, so arguments it does not
         name still reach it. With ``**kwargs: int`` each extra value must be an int.
+        ``**kwargs: Unpack[SomeTypedDict]`` declares its keys, so they become fields
+        and any other key is ignored.
+
+        Every key the LLM sends is passed to a ``**kwargs`` function, whatever its
+        name. If the function hands ``kwargs`` on, for example to an HTTP or database
+        client, name the accepted keys with ``Unpack[SomeTypedDict]`` or an explicit
+        ``args_model``.
 
         Args:
             func (Callable): The function from which to derive the schema.
@@ -133,7 +166,12 @@ class ToolHelper:
             if param.kind == Parameter.VAR_POSITIONAL:
                 continue
             if param.kind == Parameter.VAR_KEYWORD:
-                base = _extras_model(type_hints.get(param_name, Any))
+                extras_type = type_hints.get(param_name, Any)
+                if get_origin(extras_type) is Unpack:
+                    fields.update(_typed_dict_fields(get_args(extras_type)[0]))
+                    has_type_hints = True
+                else:
+                    base = _extras_model(extras_type)
                 continue
             field_type = type_hints.get(
                 param_name,

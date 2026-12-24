@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, List, Literal, TypedDict, Unpack
+from typing import Annotated, List, Literal, NotRequired, Required, TypedDict, Unpack
 
 import pytest
-from pydantic import Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from dapr_agents import tool
+from dapr_agents.tool.utils.function_calling import to_gemini_function_call_definition
 from dapr_agents.tool.utils.tool import ToolHelper
 from dapr_agents.types import ToolError
 
@@ -157,8 +158,25 @@ def test_annotated_var_keyword_validates_the_extra_values():
         wrapped.run(name="a", x="many")
 
 
+class Point(BaseModel):
+    x: int
+
+
+def model_kwargs(origin: Point, **points: Point):
+    """Return every point."""
+    return {"origin": origin, **points}
+
+
+def test_extra_values_are_serialized_like_named_arguments():
+    assert tool(model_kwargs).run(origin={"x": 0}, a={"x": 1}) == {
+        "origin": {"x": 0},
+        "a": {"x": 1},
+    }
+
+
 class SearchOptions(TypedDict, total=False):
-    region: str
+    query: Annotated[Required[str], Field(description="Text to search for")]
+    region: Annotated[str, Field(description="Region to search in")]
     limit: int
 
 
@@ -167,11 +185,54 @@ def unpacked_kwargs(**options: Unpack[SearchOptions]):
     return options
 
 
-def test_unpacked_typed_dict_is_not_used_as_the_value_type():
-    assert tool(unpacked_kwargs).run(region="eu", limit=3) == {
-        "region": "eu",
+def test_unpacked_typed_dict_keys_become_fields():
+    schema = ToolHelper.infer_func_schema(unpacked_kwargs).model_json_schema()
+    assert schema["required"] == ["query"]
+    assert "additionalProperties" not in schema
+    assert schema["properties"] == {
+        "query": {
+            "description": "Text to search for",
+            "title": "Query",
+            "type": "string",
+        },
+        "region": {
+            "description": "Region to search in",
+            "title": "Region",
+            "type": "string",
+        },
+        "limit": {"title": "Limit", "type": "integer"},
+    }
+
+
+def test_unpacked_typed_dict_validates_and_drops_unknown_keys():
+    wrapped = tool(unpacked_kwargs)
+    assert wrapped.run(query="oslo", limit="3", verify=False) == {
+        "query": "oslo",
         "limit": 3,
     }
+    with pytest.raises(ToolError):
+        wrapped.run(query="oslo", limit="many")
+    with pytest.raises(ToolError):
+        wrapped.run(limit=3)
+
+
+class TotalOptions(TypedDict):
+    region: str
+    limit: NotRequired[int]
+
+
+def named_and_unpacked(query: str, **options: Unpack[TotalOptions]):
+    """Return the query and the options."""
+    return query, options
+
+
+def test_not_required_key_is_optional_next_to_named_arguments():
+    schema = ToolHelper.infer_func_schema(named_and_unpacked).model_json_schema()
+    assert schema["required"] == ["query", "region"]
+    assert tool(named_and_unpacked).run(query="oslo", region="eu") == (
+        "oslo",
+        {"region": "eu"},
+    )
 
 
 @pytest.mark.parametrize("tool_format", ["openai", "dapr", "claude"])
@@ -194,3 +255,11 @@ def test_formatted_tool_allows_the_extra_keys(func, expected, tool_format):
 def test_formatted_tool_has_no_additional_properties_without_var_keyword(tool_format):
     formatted = ToolHelper.format_tool(sample_func, tool_format=tool_format)
     assert "additionalProperties" not in formatted["function"]["parameters"]
+
+
+@pytest.mark.parametrize("func", [var_args_func, typed_kwargs])
+def test_gemini_definition_has_no_additional_properties(func):
+    args_model = ToolHelper.infer_func_schema(func)
+    assert "additionalProperties" in args_model.model_json_schema()
+    definition = to_gemini_function_call_definition("func", "A tool.", args_model)
+    assert "additionalProperties" not in definition["parameters"]

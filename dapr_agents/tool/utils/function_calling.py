@@ -204,10 +204,13 @@ def to_gemini_function_call_definition(
         Dict[str, Any]: A dictionary containing the function's specification, including its name,
                         description, and a JSON schema of parameters formatted for the OpenAI API.
     """
+    parameters = custom_function_schema(args_schema)
+    # Not part of the Schema object that Gemini accepts for `parameters`
+    parameters.pop("additionalProperties", None)
     function_definition = OAIFunctionDefinition(
         name=name,
         description=description,
-        parameters=custom_function_schema(args_schema),
+        parameters=parameters,
     )
 
     return function_definition.model_dump()
