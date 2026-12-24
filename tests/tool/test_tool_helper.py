@@ -52,6 +52,26 @@ def annotated_func(
     return f"{city}:{count}"
 
 
+def test_format_tool_accepts_dict_tool_for_dapr():
+    tool_dict = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+
+    formatted = ToolHelper.format_tool(tool_dict, tool_format="dapr")
+
+    assert formatted == ToolHelper.format_tool(tool_dict, tool_format="openai")
+    assert formatted["function"]["name"] == "get_weather"
+
+
 def test_infer_func_schema_uses_provided_name():
     model = ToolHelper.infer_func_schema(sample_func, name="MyCustomModel")
     assert model.__name__ == "MyCustomModel"

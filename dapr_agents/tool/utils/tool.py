@@ -66,14 +66,14 @@ class ToolHelper:
         """
         from dapr_agents.tool.base import AgentTool
 
+        # Treat 'dapr' like OpenAI-style function tools; Dapr client will convert
+        fmt = tool_format if tool_format != "dapr" else "openai"
         if callable(tool) and not isinstance(tool, AgentTool):
             tool = AgentTool.from_func(tool)
         elif isinstance(tool, dict):
-            return validate_and_format_tool(tool, tool_format, use_deprecated)
+            return validate_and_format_tool(tool, fmt, use_deprecated)
         if not isinstance(tool, AgentTool):
             raise TypeError(f"Unsupported tool type: {type(tool).__name__}")
-        # Treat 'dapr' like OpenAI-style function tools; Dapr client will convert
-        fmt = tool_format if tool_format != "dapr" else "openai"
         return tool.to_function_call(format_type=fmt, use_deprecated=use_deprecated)
 
     @staticmethod
