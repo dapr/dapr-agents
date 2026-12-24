@@ -17,6 +17,7 @@ Run as python mcp_echo_server.py stdio or
 python mcp_echo_server.py streamable-http <port>.
 """
 
+import asyncio
 import sys
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -29,6 +30,12 @@ def build_server(port: int = 8000) -> FastMCP:
     async def add(a: int, b: int) -> str:
         """Add two integers."""
         return f"sum={a + b}"
+
+    @server.tool()
+    async def wait(seconds: float) -> str:
+        """Answer after the given number of seconds."""
+        await asyncio.sleep(seconds)
+        return "done"
 
     @server.tool()
     async def request_header(header: str, ctx: Context) -> str:
