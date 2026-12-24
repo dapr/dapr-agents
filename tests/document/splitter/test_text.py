@@ -179,3 +179,68 @@ def test_split_documents_does_not_jump_backwards_on_duplicate_phrases():
     assert chunks[2].metadata["end_index"] == source.find("repeated text") + len(
         "repeated text"
     )
+
+
+def test_split_breaks_down_paragraphs_larger_than_chunk_size():
+    """Long paragraphs must be split further, not returned as oversized chunks."""
+    paragraphs = [
+        " ".join(f"p{number}w{word}" for word in range(300)) for number in range(3)
+    ]
+    text = "\n\n".join(paragraphs)
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
+def test_split_breaks_down_text_without_separators():
+    text = "x" * 950 + "\n\n" + "y" * 950
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
+def test_split_respects_custom_sizing_function():
+    """Sizes measured in something other than characters are respected too."""
+
+    def count_tokens(text: str) -> int:
+        return -(-len(text) // 4)
+
+    text = "x" * 950 + "\n\n" + "word " * 200
+    splitter = TextSplitter(
+        chunk_size=50, chunk_overlap=0, chunk_size_function=count_tokens
+    )
+
+    chunks = splitter.split(text)
+
+    assert max(count_tokens(chunk) for chunk in chunks) <= 50
+    assert "".join(chunks) == text
+
+
+def test_split_overlap_does_not_exceed_chunk_size():
+    text = "a" * 148 + "\n\n" + "b" * 298 + "\n\n" + "c" * 98
+    splitter = TextSplitter(chunk_size=400, chunk_overlap=200)
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 400
+    for letter, count in (("a", 148), ("b", 298), ("c", 98)):
+        assert any(letter * count in chunk for chunk in chunks)
+
+
+def test_split_documents_keeps_source_offsets_for_oversized_paragraphs():
+    text = "\n\n".join(
+        " ".join(f"p{number}w{word}" for word in range(300)) for number in range(2)
+    )
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=50)
+
+    chunks = splitter.split_documents([Document(text=text, metadata={})])
+
+    for chunk in chunks:
+        start, end = chunk.metadata["start_index"], chunk.metadata["end_index"]
+        assert text[start:end] == chunk.text
