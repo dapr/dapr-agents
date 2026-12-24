@@ -100,17 +100,25 @@ def _content_block(block: Any) -> Dict[str, Any]:
     return block.model_dump(mode="json", exclude_none=True)
 
 
+def _json_key(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
 def _repeats_text(structured: Dict[str, Any], texts: List[str]) -> bool:
     """Whether ``texts`` already carry ``structured``, as MCP servers should do."""
-    # Results that are not objects are wrapped as {"result": ...}.
-    value = structured["result"] if set(structured) == {"result"} else structured
+    forms: List[Any] = [structured]
+    if set(structured) == {"result"}:
+        # Results that are not objects are wrapped as {"result": ...}.
+        forms.append(structured["result"])
     parsed: List[Any] = []
     for text in texts:
         try:
             parsed.append(json.loads(text))
         except ValueError:
             parsed.append(text)
-    return value in (texts, parsed) or value in texts or value in parsed
+    # Compared as JSON because True == 1 in Python.
+    carried = {_json_key(value) for value in (texts, parsed, *texts, *parsed)}
+    return any(_json_key(form) in carried for form in forms)
 
 
 def _tool_output(result: Any) -> Dict[str, Any]:

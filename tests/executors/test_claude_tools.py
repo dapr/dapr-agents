@@ -20,11 +20,15 @@ import threading
 import pytest
 from mcp.types import (
     AudioContent,
+    BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
+    TextResourceContents,
 )
 from pydantic import BaseModel
 
@@ -190,6 +194,41 @@ class TestMcpToolResults:
             "[audio content (audio/wav) is not supported]"
         ]
 
+    @pytest.mark.parametrize(
+        "block, expected",
+        [
+            (
+                EmbeddedResource(
+                    type="resource",
+                    resource=TextResourceContents(uri="file:///a.txt", text="notes"),
+                ),
+                "notes",
+            ),
+            (
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri="file:///a.pdf", blob="JVBERg==", mimeType="application/pdf"
+                    ),
+                ),
+                "[resource content (application/pdf) is not supported]",
+            ),
+            (
+                ResourceLink(
+                    type="resource_link",
+                    name="report",
+                    uri="file:///r.txt",
+                    description="Monthly report",
+                ),
+                "report\nfile:///r.txt\nMonthly report",
+            ),
+        ],
+        ids=["text-resource", "blob-resource", "resource-link"],
+    )
+    async def test_resources_reach_claude_as_text(self, block, expected):
+        out = await _call_as_claude(CallToolResult(content=[block]))
+        assert [(b.type, b.text) for b in out.content] == [("text", expected)]
+
     async def test_structured_content_is_added_when_text_lacks_it(self):
         out = await _call_as_claude(
             CallToolResult(
@@ -210,6 +249,8 @@ class TestMcpToolResults:
             (["7"], {"result": 7}),
             (["a", "b"], {"result": ["a", "b"]}),
             (['{"id": 1}', '{"id": 2}'], {"result": [{"id": 1}, {"id": 2}]}),
+            # An object whose only key is "result" is sent as it is.
+            (['{"result": "shipped"}'], {"result": "shipped"}),
         ],
     )
     async def test_structured_content_is_not_repeated(self, texts, structured):
@@ -219,6 +260,12 @@ class TestMcpToolResults:
             )
         )
         assert [block.text for block in out.content] == texts
+
+    async def test_structured_content_of_another_type_is_not_a_repeat(self):
+        out = await _call_as_claude(
+            CallToolResult(content=[_text("1")], structuredContent={"result": True})
+        )
+        assert [block.text for block in out.content] == ["1", '{"result": true}']
 
     async def test_empty_structured_result_is_not_lost(self):
         out = await _call_as_claude(
