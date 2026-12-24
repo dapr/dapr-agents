@@ -20,6 +20,7 @@ from .dapr import DaprChatClient
 from .elevenlabs import ElevenLabsSpeechClient
 from .huggingface.chat import HFHubChatClient
 from .iflytek.chat import IFlytekChatClient
+from .martllm.chat import MartLLMChatClient
 from .mistral.chat import MistralChatClient
 from .nvidia.chat import NVIDIAChatClient
 from .nvidia.embeddings import NVIDIAEmbeddingClient
@@ -41,6 +42,7 @@ __all__ = [
     "AnthropicChatClient",
     "AtlaraChatClient",
     "AtlasCloudChatClient",
+    "MartLLMChatClient",
     "LiteLLMChatClient",
 ]
 
