@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.websocket import websocket_client
-from httpx import AsyncClient
+from httpx import AsyncClient, Timeout
 
 from dapr_agents.types.tools import (
     SseServerParameters,
@@ -115,6 +115,16 @@ async def start_streamable_http_session(
     """
     server_params = StreamableHTTPServerParameters(**params)
     try:
+        # streamable_http_client does not close a client it is given.
+        http_client = await stack.enter_async_context(
+            AsyncClient(
+                timeout=Timeout(
+                    server_params.timeout.total_seconds(),
+                    read=server_params.sse_read_timeout.total_seconds(),
+                ),
+                headers=server_params.headers,
+            )
+        )
         (
             read_stream,
             write_stream,
@@ -122,10 +132,7 @@ async def start_streamable_http_session(
         ) = await stack.enter_async_context(
             streamable_http_client(
                 url=server_params.url,
-                http_client=AsyncClient(
-                    timeout=server_params.timeout.seconds,
-                    headers=server_params.headers,
-                ),
+                http_client=http_client,
                 terminate_on_close=server_params.terminate_on_close,
             )
         )

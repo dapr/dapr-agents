@@ -19,12 +19,14 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Optional, Set
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from anyio import BrokenResourceError
 from mcp.types import CallToolResult, Prompt, TextContent
@@ -32,6 +34,7 @@ from mcp.types import Tool as MCPTool
 
 from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.mcp import MCPClient
+from dapr_agents.tool.mcp.transport import start_streamable_http_session
 
 
 def _make_session():
@@ -666,6 +669,54 @@ async def test_streamable_http_tools_still_work_after_close(streamable_http_url)
     result = await tools["echo_add"].arun(a=4, b=5)
 
     assert _tool_text(result) == "sum=9"
+
+
+async def test_streamable_http_tool_may_outlast_the_connection_timeout(
+    streamable_http_url,
+):
+    """Waiting for a tool's answer is limited by sse_read_timeout, not timeout."""
+    client = MCPClient()
+    await client.connect_streamable_http(
+        server_name="echo", url=streamable_http_url, timeout=1, sse_read_timeout=30
+    )
+    tools = {tool.name: tool for tool in client.get_all_tools()}
+    await client.close()
+
+    result = await asyncio.wait_for(tools["echo_wait"].arun(seconds=2), timeout=10)
+
+    assert _tool_text(result) == "done"
+
+
+@pytest.mark.parametrize(
+    "params, connect, read",
+    [
+        ({}, 30, 300),
+        ({"timeout": 0.5, "sse_read_timeout": 1.5}, 0.5, 1.5),
+        ({"timeout": 5, "sse_read_timeout": timedelta(days=1)}, 5, 86400),
+    ],
+    ids=["defaults", "fractions", "days"],
+)
+async def test_streamable_http_client_timeouts_and_cleanup(params, connect, read):
+    http_clients = []
+
+    @asynccontextmanager
+    async def fake_transport(*, url, http_client, terminate_on_close):
+        http_clients.append(http_client)
+        yield AsyncMock(), AsyncMock(), lambda: None
+
+    with (
+        patch("dapr_agents.tool.mcp.transport.streamable_http_client", fake_transport),
+        patch("dapr_agents.tool.mcp.transport.ClientSession"),
+    ):
+        async with AsyncExitStack() as stack:
+            await start_streamable_http_session(
+                {"url": "http://mcp.invalid/mcp", **params}, stack
+            )
+            (http_client,) = http_clients
+            assert http_client.timeout == httpx.Timeout(connect, read=read)
+            assert not http_client.is_closed
+
+    assert http_client.is_closed
 
 
 async def test_stdio_duplicate_connect_refused_until_close():
