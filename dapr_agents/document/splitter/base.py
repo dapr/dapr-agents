@@ -236,9 +236,15 @@ class SplitterBase(BaseModel, ABC):
             List[str]: Slices that join back to the original text, or the whole text
                 as one slice if a sentence cannot be found in it.
         """
+        try:
+            sentences = self._split_by_sentences(text)
+        except LookupError:
+            # NLTK is installed but its sentence data is not
+            sentences = self._regex_split(text)
+
         starts = []
         cursor = 0
-        for sentence in self._split_by_sentences(text):
+        for sentence in sentences:
             position = text.find(sentence, cursor)
             if position == -1:
                 return [text]

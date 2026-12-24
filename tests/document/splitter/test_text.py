@@ -276,6 +276,28 @@ def test_split_keeps_sentences_whole_with_custom_separators(
     assert all(chunk.rstrip().endswith(".") for chunk in chunks)
 
 
+@pytest.mark.parametrize(
+    "paragraph",
+    ["x" * 950, " ".join(f"Sentence number {number}." for number in range(50))],
+    ids=["no sentences", "sentences"],
+)
+def test_split_falls_back_when_nltk_data_is_missing(monkeypatch, paragraph):
+    """NLTK can be installed without its sentence data, which raises LookupError."""
+
+    def raise_missing_data(text: str) -> list[str]:
+        raise LookupError("Resource punkt_tab not found.")
+
+    monkeypatch.setattr(base, "NLTK_AVAILABLE", True)
+    monkeypatch.setattr(base, "sent_tokenize", raise_missing_data)
+    text = f"{paragraph}\n\n{paragraph}"
+    splitter = TextSplitter(chunk_size=200, chunk_overlap=0, fallback_separators=[])
+
+    chunks = splitter.split(text)
+
+    assert max(len(chunk) for chunk in chunks) <= 200
+    assert "".join(chunks) == text
+
+
 def test_split_by_length_does_not_measure_all_remaining_text():
     """The work stays proportional to the text, even without any separator."""
     measured = 0
