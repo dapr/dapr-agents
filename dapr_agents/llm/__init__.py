@@ -26,6 +26,7 @@ from .nvidia.embeddings import NVIDIAEmbeddingClient
 from .openai.audio import OpenAIAudioClient
 from .openai.chat import OpenAIChatClient
 from .openai.embeddings import OpenAIEmbeddingClient
+from .trustedrouter.chat import TrustedRouterChatClient
 
 __all__ = [
     "OpenAIChatClient",
@@ -41,6 +42,7 @@ __all__ = [
     "AnthropicChatClient",
     "AtlaraChatClient",
     "AtlasCloudChatClient",
+    "TrustedRouterChatClient",
     "LiteLLMChatClient",
 ]
 

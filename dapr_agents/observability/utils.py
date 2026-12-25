@@ -343,6 +343,8 @@ def resolve_provider_name(instance: Any) -> str:
         return "atlascloud"
     if "atlara" in module:
         return "atlara"
+    if "trustedrouter" in module:
+        return "trustedrouter"
     if "huggingface" in module:
         return "huggingface"
     return "unknown"
