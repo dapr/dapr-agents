@@ -392,6 +392,9 @@ class AgentTool(BaseModel):
 
                 validated_args = self.args_model(**kwargs)
                 out = validated_args.model_dump(exclude_none=True)
+                # A `**kwargs` function also gets the extra keys that are None
+                extras = validated_args.model_extra or {}
+                out.update({k: v for k, v in extras.items() if v is None})
 
                 # Always return flat args for executors (unwrap if model was kwargs-wrapped)
                 if (
@@ -518,6 +521,10 @@ def tool(
 ) -> AgentTool:
     """
     A decorator to wrap a function with an `AgentTool` for validation and metadata.
+
+    A function that takes ``**kwargs`` receives every key the LLM sends, not only the
+    ones it names. If it hands them on, for example to an HTTP or database client, limit
+    them with ``**kwargs: Unpack[SomeTypedDict]`` or an ``args_model``.
 
     Args:
         func (Optional[Callable]): The function to wrap.
