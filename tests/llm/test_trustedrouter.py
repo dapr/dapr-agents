@@ -69,7 +69,9 @@ def test_trustedrouter_generate(mock_openai_class):
 
     assert response.get_message().content == "Hello from TrustedRouter"
     mock_openai_class.assert_called_once_with(
-        api_key="fake-key", base_url="https://api.trustedrouter.com/v1"
+        api_key="fake-key",
+        base_url="https://api.trustedrouter.com/v1",
+        default_headers={"X-Title": "Dapr Agents"},
     )
     mock_instance.chat.completions.create.assert_called_once()
 

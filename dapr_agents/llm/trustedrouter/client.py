@@ -35,8 +35,8 @@ class TrustedRouterClientBase(LLMClientBase):
     api_key: Optional[str] = Field(
         default=None,
         description=(
-            "API key (from https://trustedrouter.com/console/api-keys) for authenticating "
-            "with the TrustedRouter API. If not provided, it will be sourced from the "
+            "API key (from https://trustedrouter.com/console/api-keys?utm_source=dapr-agents) "
+            "for authenticating with the TrustedRouter API. If not provided, it will be sourced from the "
             "'TRUSTEDROUTER_API_KEY' environment variable."
         ),
     )
@@ -90,7 +90,11 @@ class TrustedRouterClientBase(LLMClientBase):
         config = self.config
 
         logger.info("Initializing TrustedRouter API client...")
-        return OpenAI(api_key=config.api_key, base_url=config.base_url)
+        return OpenAI(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            default_headers={"X-Title": "Dapr Agents"},
+        )
 
     @property
     def config(self) -> TrustedRouterClientConfig:
