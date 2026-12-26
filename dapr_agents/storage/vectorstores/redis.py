@@ -44,6 +44,7 @@ FIELD_DOC_ID = "doc_id"
 FIELD_DOCUMENT = "document"
 FIELD_METADATA = "metadata"
 FIELD_EMBEDDING = "embedding"
+_SCAN_PAGE_SIZE = 1000
 
 
 class RedisVectorStore(VectorStoreBase):
@@ -258,21 +259,67 @@ class RedisVectorStore(VectorStoreBase):
             if client is not None:
                 client.close()
 
-    def get(self, ids: Optional[List[str]] = None) -> List[Dict]:
+    @staticmethod
+    def _decode_redis_doc(doc: Dict[str, Any], fallback_id: str = "") -> Dict[str, Any]:
+        """Normalize a RedisVL document dict into the standard vector store shape."""
+        metadata_str = doc.get(FIELD_METADATA, "{}")
+        try:
+            metadata = json.loads(metadata_str)
+        except (json.JSONDecodeError, TypeError):
+            metadata = {}
+        return {
+            "id": doc.get(FIELD_DOC_ID, fallback_id),
+            "document": doc.get(FIELD_DOCUMENT, ""),
+            "metadata": metadata,
+        }
+
+    def _scan_all_documents(self) -> List[Any]:
+        """Paginate through all indexed documents when retrieving without explicit IDs."""
+        page_size = _SCAN_PAGE_SIZE
+        query = FilterQuery(
+            return_fields=[FIELD_DOC_ID, FIELD_DOCUMENT, FIELD_METADATA],
+            num_results=page_size,
+        )
+        if not hasattr(query, "paging"):
+            batch = self.search_index.query(query)
+            if len(batch) >= page_size:
+                logger.warning(
+                    f"RedisVectorStore.get() scan returned {len(batch)} documents without pagination support; results may be truncated."
+                )
+            return [("", doc) for doc in batch]
+
+        raw_docs: List[Any] = []
+        offset = 0
+        while True:
+            query.paging(offset, page_size)
+            batch = self.search_index.query(query)
+            if not batch:
+                break
+            raw_docs.extend(("", doc) for doc in batch)
+            if len(batch) < page_size:
+                break
+            offset += len(batch)
+        return raw_docs
+
+    def get(
+        self,
+        ids: Optional[List[str]] = None,
+        *,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict]:
         """
-        Retrieves documents from the Redis index by IDs.
-        If no IDs are provided, retrieves all documents.
+        Retrieves documents from the Redis index by IDs and optional metadata filters.
+        If no IDs are provided, paginates through all indexed documents.
 
         Args:
             ids (Optional[List[str]]): The IDs of the documents to retrieve.
-                If None, retrieves all documents (limited to 10,000 results).
+                If None, scans all indexed documents via paginated ``FilterQuery``.
+            metadata_filter (Optional[Dict[str, Any]]): Keyword-only optional key-value metadata filter.
+                Because ``FIELD_METADATA`` is stored as a JSON text blob in Redis, filtering
+                matches exact decoded metadata values on retrieved records.
 
         Returns:
             List[Dict]: A list of dictionaries containing document data.
-
-        Note:
-            When retrieving all documents (ids=None), results are limited to 10,000.
-            For indexes with more documents, use specific IDs or implement pagination.
         """
         if FilterQuery is None:
             raise ImportError(
@@ -283,40 +330,16 @@ class RedisVectorStore(VectorStoreBase):
 
         try:
             if ids is not None:
-                for doc_id in ids:
-                    doc = self.search_index.fetch(doc_id)
-                    if doc:
-                        metadata_str = doc.get(FIELD_METADATA, "{}")
-                        try:
-                            metadata = json.loads(metadata_str)
-                        except (json.JSONDecodeError, TypeError):
-                            metadata = {}
-                        results.append(
-                            {
-                                "id": doc.get(FIELD_DOC_ID, doc_id),
-                                "document": doc.get(FIELD_DOCUMENT, ""),
-                                "metadata": metadata,
-                            }
-                        )
+                raw_docs = [(doc_id, self.search_index.fetch(doc_id)) for doc_id in ids]
             else:
-                query = FilterQuery(
-                    return_fields=[FIELD_DOC_ID, FIELD_DOCUMENT, FIELD_METADATA],
-                    num_results=10000,
-                )
-                docs = self.search_index.query(query)
-                for doc in docs:
-                    metadata_str = doc.get(FIELD_METADATA, "{}")
-                    try:
-                        metadata = json.loads(metadata_str)
-                    except (json.JSONDecodeError, TypeError):
-                        metadata = {}
-                    results.append(
-                        {
-                            "id": doc.get(FIELD_DOC_ID, ""),
-                            "document": doc.get(FIELD_DOCUMENT, ""),
-                            "metadata": metadata,
-                        }
-                    )
+                raw_docs = self._scan_all_documents()
+
+            for fallback_id, doc in raw_docs:
+                if not doc:
+                    continue
+                record = self._decode_redis_doc(doc, fallback_id=fallback_id)
+                if self.matches_metadata_filter(record["metadata"], metadata_filter):
+                    results.append(record)
 
             return results
 

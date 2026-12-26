@@ -162,21 +162,33 @@ class ChromaVectorStore(VectorStoreBase):
         self,
         ids: Optional[List[str]] = None,
         include: Optional[List[str]] = ["documents", "metadatas"],
+        *,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
         """
-        Retrieves items from the Chroma collection by IDs. If no IDs are provided, retrieves all items.
+        Retrieves items from the Chroma collection by IDs and optional metadata filters.
+        If no IDs are provided, retrieves all matching items.
 
         Args:
-            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves all items.
+            ids (Optional[List[str]]): The IDs of the items to retrieve. If None, retrieves all matching items.
             include (Optional[List[str]]): List of fields to include in the response.
+            metadata_filter (Optional[Dict[str, Any]]): Keyword-only optional key-value metadata
+                filter forwarded to Chroma's ``where`` clause (multi-key filters are wrapped in ``$and``).
 
         Returns:
             List[Dict]: A list of dictionaries containing the metadata and documents of the retrieved items.
         """
-        if ids is None:
-            items = self.collection.get(include=include)
-        else:
-            items = self.collection.get(ids=ids, include=include)
+        get_kwargs: Dict[str, Any] = {"include": include}
+        if ids is not None:
+            get_kwargs["ids"] = ids
+        if metadata_filter:
+            if len(metadata_filter) == 1:
+                get_kwargs["where"] = metadata_filter
+            else:
+                get_kwargs["where"] = {
+                    "$and": [{k: v} for k, v in metadata_filter.items()]
+                }
+        items = self.collection.get(**get_kwargs)
 
         # Chroma returns None (not an empty list) for any field left out of
         # `include`, so zip() would crash on a customized include list.

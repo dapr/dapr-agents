@@ -11,15 +11,17 @@
 # limitations under the License.
 #
 
+import json
 import pytest
 import uuid
+
+from dapr_agents.storage.vectorstores.redis import RedisVectorStore
 
 try:
     import redisvl  # noqa: F401
     from redis import Redis
     from redis.exceptions import ConnectionError as RedisConnectionError
     from dapr_agents.document.embedder.sentence import SentenceTransformerEmbedder
-    from dapr_agents.storage.vectorstores.redis import RedisVectorStore
 
     REDIS_AVAILABLE = True
 except ImportError:
@@ -27,9 +29,8 @@ except ImportError:
     Redis = None  # type: ignore
     RedisConnectionError = ConnectionError  # Fallback to built-in ConnectionError
     SentenceTransformerEmbedder = None  # type: ignore
-    RedisVectorStore = None  # type: ignore
 
-pytestmark = pytest.mark.skipif(
+requires_redis = pytest.mark.skipif(
     not REDIS_AVAILABLE,
     reason="redisvl or sentence-transformers not installed - optional dependencies",
 )
@@ -50,6 +51,7 @@ def redis_available():
         pytest.skip(f"Redis not available: {e}")
 
 
+@requires_redis
 class TestRedisVectorStore:
     """Test cases for RedisVectorStore."""
 
@@ -223,3 +225,199 @@ class TestRedisVectorStore:
 
         fetched_after_delete = vector_store.get([doc1_id])
         assert not fetched_after_delete, "Expected no documents after deletion"
+
+
+class TestRedisVectorStoreGet:
+    """Stubbed unit tests for RedisVectorStore.get() metadata filtering."""
+
+    @staticmethod
+    def _make_store(search_index):
+        store = object.__new__(RedisVectorStore)
+        object.__setattr__(store, "search_index", search_index)
+        return store
+
+    def test_get_filters_scanned_documents_by_metadata(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        class StubFilterQuery:
+            def __init__(self, return_fields, num_results):
+                self.return_fields = return_fields
+                self.num_results = num_results
+
+        class StubSearchIndex:
+            def query(self, _query):
+                return [
+                    {
+                        "doc_id": "1",
+                        "document": "wf1",
+                        "metadata": json.dumps(
+                            {"workflow_instance_id": "wf-1", "round": 1}
+                        ),
+                    },
+                    {
+                        "doc_id": "2",
+                        "document": "wf2",
+                        "metadata": json.dumps(
+                            {"workflow_instance_id": "wf-2", "round": 1}
+                        ),
+                    },
+                    {
+                        "doc_id": "3",
+                        "document": "bad-json",
+                        "metadata": "{not-json",
+                    },
+                ]
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", StubFilterQuery)
+        store = self._make_store(StubSearchIndex())
+
+        filtered = store.get(metadata_filter={"workflow_instance_id": "wf-1"})
+        assert filtered == [
+            {
+                "id": "1",
+                "document": "wf1",
+                "metadata": {"workflow_instance_id": "wf-1", "round": 1},
+            }
+        ]
+        assert len(store.get()) == 3
+
+    def test_get_by_ids_also_applies_metadata_filter(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", object)
+
+        records = {
+            "1": {
+                "doc_id": "1",
+                "document": "wf1",
+                "metadata": json.dumps({"workflow_instance_id": "wf-1"}),
+            },
+            "2": {
+                "doc_id": "2",
+                "document": "wf2",
+                "metadata": json.dumps({"workflow_instance_id": "wf-2"}),
+            },
+        }
+
+        class StubSearchIndex:
+            def fetch(self, doc_id):
+                return records.get(doc_id)
+
+        store = self._make_store(StubSearchIndex())
+        result = store.get(
+            ids=["1", "2", "missing"],
+            metadata_filter={"workflow_instance_id": "wf-2"},
+        )
+        assert result == [
+            {
+                "id": "2",
+                "document": "wf2",
+                "metadata": {"workflow_instance_id": "wf-2"},
+            }
+        ]
+
+    def test_get_paginates_scan_until_exhausted(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        class StubFilterQuery:
+            def __init__(self, return_fields, num_results):
+                self.return_fields = return_fields
+                self.num_results = num_results
+                self.offset = 0
+                self.paging_calls = []
+
+            def paging(self, offset, num):
+                self.offset = offset
+                self.num_results = num
+                self.paging_calls.append((offset, num))
+                return self
+
+        all_docs = [
+            {
+                "doc_id": str(i),
+                "document": f"doc-{i}",
+                "metadata": json.dumps({"wf": "target" if i in (1, 4) else "other"}),
+            }
+            for i in range(5)
+        ]
+
+        class StubSearchIndex:
+            def __init__(self):
+                self.queries = []
+
+            def query(self, query):
+                self.queries.append((query.offset, query.num_results))
+                return all_docs[query.offset : query.offset + query.num_results]
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", StubFilterQuery)
+        monkeypatch.setattr(redis_mod, "_SCAN_PAGE_SIZE", 2)
+        search_index = StubSearchIndex()
+        store = self._make_store(search_index)
+
+        result = store.get(metadata_filter={"wf": "target"})
+
+        assert search_index.queries == [(0, 2), (2, 2), (4, 2)]
+        assert [row["id"] for row in result] == ["1", "4"]
+
+    def test_get_warns_when_scan_hits_limit_without_paging(self, monkeypatch, caplog):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        class StubFilterQueryNoPaging:
+            def __init__(self, return_fields, num_results):
+                self.return_fields = return_fields
+                self.num_results = num_results
+
+        class StubSearchIndex:
+            def query(self, _query):
+                return [
+                    {
+                        "doc_id": str(i),
+                        "document": f"doc-{i}",
+                        "metadata": "{}",
+                    }
+                    for i in range(2)
+                ]
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", StubFilterQueryNoPaging)
+        monkeypatch.setattr(redis_mod, "_SCAN_PAGE_SIZE", 2)
+        store = self._make_store(StubSearchIndex())
+
+        with caplog.at_level("WARNING"):
+            rows = store.get()
+
+        assert len(rows) == 2
+        assert "results may be truncated" in caplog.text
+
+    def test_get_distinguishes_bool_from_int_in_metadata_filter(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", object)
+        records = {
+            "1": {
+                "doc_id": "1",
+                "document": "bool-true",
+                "metadata": json.dumps({"active": True}),
+            },
+            "2": {
+                "doc_id": "2",
+                "document": "int-one",
+                "metadata": json.dumps({"active": 1}),
+            },
+        }
+
+        class StubSearchIndex:
+            def fetch(self, doc_id):
+                return records.get(doc_id)
+
+        store = self._make_store(StubSearchIndex())
+        assert [
+            r["id"] for r in store.get(ids=["1", "2"], metadata_filter={"active": True})
+        ] == ["1"]
+
+    def test_get_requires_metadata_filter_to_be_keyword_only(self, monkeypatch):
+        import dapr_agents.storage.vectorstores.redis as redis_mod
+
+        monkeypatch.setattr(redis_mod, "FilterQuery", object)
+        store = self._make_store(object())
+        with pytest.raises(TypeError):
+            store.get(None, {"active": True})
