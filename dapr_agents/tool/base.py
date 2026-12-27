@@ -277,12 +277,17 @@ class AgentTool(BaseModel):
                 field_definitions = {}
                 for param in params:
                     annotation = (
-                        param.annotation if hasattr(param, "annotation") else Any
+                        param.to_param().annotation
+                        if hasattr(param, "to_param")
+                        else Any
                     )
-                    if param.required:
-                        field_definitions[param.name] = (annotation, ...)
-                    else:
-                        field_definitions[param.name] = (Optional[annotation], None)
+                    field_definitions[param.name] = (
+                        annotation,
+                        Field(
+                            ... if param.required else None,
+                            description=getattr(param, "description", None),
+                        ),
+                    )
                 if field_definitions:
                     tool_args_model = create_model(
                         f"{tool_name}Args", **field_definitions

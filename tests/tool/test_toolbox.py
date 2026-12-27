@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from mcp.types import CallToolResult
+from toolbox_core.protocol import ParameterSchema
 
 from dapr_agents.tool.base import AgentTool
 
@@ -99,6 +100,32 @@ class TestFromToolbox:
         # Optional fields should have None default
         assert not fields["status"].is_required()
         assert not fields["limit"].is_required()
+
+    def test_schema_keeps_param_types_and_descriptions(self):
+        """The LLM sees each parameter's type and description."""
+        mock_tool = MockToolboxSyncTool(
+            name="book_hotel",
+            description="Books a hotel",
+            params=[
+                ParameterSchema(
+                    name="hotel_id", type="integer", description="Hotel ID"
+                ),
+                ParameterSchema(
+                    name="note", type="string", description="A note", required=False
+                ),
+            ],
+        )
+
+        definition = AgentTool.from_toolbox(mock_tool).to_function_call()
+
+        assert definition["function"]["parameters"]["properties"] == {
+            "hotel_id": {"type": "integer", "description": "Hotel ID"},
+            "note": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "description": "A note",
+            },
+        }
 
     def test_tool_with_no_params(self):
         """Test conversion of a tool with no parameters."""
