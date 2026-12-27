@@ -47,6 +47,29 @@ def test_create_embedding_call_args_override_instance_defaults():
     assert captured["extra_body"]["truncate"] == "START"
 
 
+@pytest.mark.parametrize(
+    ("instance_dimensions", "call_kwargs", "expected_dimensions"),
+    [
+        (256, {}, 256),
+        (256, {"dimensions": 128}, 128),
+        (256, {"dimensions": None}, 256),
+        (None, {"dimensions": 128}, 128),
+        (None, {}, None),
+    ],
+)
+def test_create_embedding_resolves_dimensions(
+    instance_dimensions, call_kwargs, expected_dimensions
+):
+    client, captured = _client_with_captured_body(dimensions=instance_dimensions)
+
+    client.create_embedding(input="hello", **call_kwargs)
+
+    if expected_dimensions is None:
+        assert "dimensions" not in captured
+    else:
+        assert captured["dimensions"] == expected_dimensions
+
+
 def test_create_embedding_does_not_mutate_caller_extra_body_or_leak_to_later_calls():
     indexing, captured_indexing = _client_with_captured_body(
         input_type="passage", truncate="START"

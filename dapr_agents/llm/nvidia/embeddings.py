@@ -85,7 +85,8 @@ class NVIDIAEmbeddingClient(NVIDIAClientBase):
             input_type (Optional[Literal["query", "passage"]]): Specifies the mode of operation. Overrides the default if provided.
             truncate (Optional[Literal["NONE", "START", "END"]]): Handling for inputs exceeding max token length.
             encoding_format (Optional[Literal["float", "base64"]]): Format for the embeddings. Defaults to the instance setting.
-            dimensions (Optional[int]): Number of dimensions for the embeddings. Only supported by certain models.
+            dimensions (Optional[int]): Number of dimensions for the embeddings. Defaults to the instance setting.
+                Only supported by certain models.
             extra_body (Optional[Dict[str, Any]]): Additional parameters to pass in the request body.
 
         Returns:
@@ -114,6 +115,7 @@ class NVIDIAEmbeddingClient(NVIDIAClientBase):
             body["extra_body"]["input_type"] = input_type
         if truncate:
             body["extra_body"]["truncate"] = truncate
+        dimensions = self.dimensions if dimensions is None else dimensions
         if dimensions:
             body["dimensions"] = dimensions
 
