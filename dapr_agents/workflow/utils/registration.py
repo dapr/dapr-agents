@@ -31,7 +31,7 @@ from typing import (
 import dapr.ext.workflow as wf
 from dapr.clients import DaprClient
 from fastapi import Body, FastAPI
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 
 from dapr_agents.types.exceptions import PubSubNotAvailableError
 from dapr_agents.types.workflow import HttpRouteSpec, PubSubRouteSpec
@@ -352,13 +352,7 @@ def _mount_http_bindings(
 
                     result = await _invoke(bound_handler, parsed)
 
-                    if isinstance(result, Response):
-                        return result
-                    if isinstance(
-                        result, (dict, list, str, int, float, bool, type(None))
-                    ):
-                        return result
-                    return JSONResponse(content=result)
+                    return result
 
                 except Exception:
                     logger.exception("HTTP handler error for %s %s.", method_b, path_b)
