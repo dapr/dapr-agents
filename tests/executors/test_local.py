@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from dapr_agents.executors.local import LocalCodeExecutor
+from dapr_agents.types.executor import CodeSnippet, ExecutionRequest
 
 PROBE_TIMEOUT = 5
 
@@ -45,3 +46,52 @@ class TestGetMissingPackages:
             PROBE_TIMEOUT,
         )
         assert missing == ["definitely_not_a_real_package_xyz"]
+
+
+class TestSnippetProcessCleanup:
+    """A stopped snippet must not leave its child processes running."""
+
+    CHILD_LIFETIME = 2
+    # The subshell is a child of the ``sh`` process that the executor launches.
+    SNIPPET = f"(touch started; sleep {CHILD_LIFETIME}; touch survived); true"
+
+    @pytest.fixture
+    def workdir(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.fixture
+    def executor(self, workdir):
+        return LocalCodeExecutor(cache_dir=workdir / "envs", sandbox="none")
+
+    def _request(self, timeout: int) -> ExecutionRequest:
+        snippet = CodeSnippet(language="sh", code=self.SNIPPET, timeout=timeout)
+        return ExecutionRequest(snippets=[snippet])
+
+    async def _wait_until_started(self, workdir: Path) -> None:
+        while not (workdir / "started").exists():
+            await asyncio.sleep(0.01)
+
+    async def _assert_child_was_killed(self, workdir: Path) -> None:
+        assert (workdir / "started").exists()
+        await asyncio.sleep(self.CHILD_LIFETIME + 0.5)
+        assert not (workdir / "survived").exists()
+
+    @pytest.mark.asyncio
+    async def test_timeout_kills_child_processes(self, executor, workdir):
+        [result] = await executor.execute(self._request(timeout=1))
+
+        assert result.status == "error"
+        assert result.output == "execution timed out"
+        await self._assert_child_was_killed(workdir)
+
+    @pytest.mark.asyncio
+    async def test_cancellation_kills_child_processes(self, executor, workdir):
+        execution = asyncio.create_task(executor.execute(self._request(timeout=30)))
+        await asyncio.wait_for(self._wait_until_started(workdir), PROBE_TIMEOUT)
+
+        execution.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+        await self._assert_child_was_killed(workdir)

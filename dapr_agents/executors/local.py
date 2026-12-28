@@ -31,6 +31,7 @@ from dapr_agents.executors.utils.package_manager import (
     get_install_command,
     get_project_type,
 )
+from dapr_agents.executors.utils.process_group import run_in_process_group
 from dapr_agents.types.executor import ExecutionRequest, ExecutionResult
 
 logger = logging.getLogger(__name__)
@@ -323,20 +324,17 @@ class LocalCodeExecutor(CodeExecutorBase):
             ``ExecutionResult`` with captured output.
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
-            status = "success" if proc.returncode == 0 else "error"
-            if err:
-                logger.debug("stderr: %s", err.decode().strip())
+            completed = await run_in_process_group(cmd, timeout)
+            status = "success" if completed.returncode == 0 else "error"
+            if completed.stderr:
+                logger.debug("stderr: %s", completed.stderr.decode().strip())
             return ExecutionResult(
-                status=status, output=out.decode(), exit_code=proc.returncode
+                status=status,
+                output=completed.stdout.decode(),
+                exit_code=completed.returncode,
             )
 
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             return ExecutionResult(
                 status="error", output="execution timed out", exit_code=1
             )
