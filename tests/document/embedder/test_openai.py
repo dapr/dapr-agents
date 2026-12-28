@@ -11,6 +11,7 @@
 # limitations under the License.
 #
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -63,3 +64,45 @@ class TestOpenAIEmbedder:
             result = embedder.embed("hello")
         assert result == [3.0, 4.0]
         assert np.isclose(np.linalg.norm(result), 5.0)
+
+    def test_unrecognized_model_preserves_configured_model(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        embedder = OpenAIEmbedder(
+            model="nomic-embed-text", base_url="http://localhost:11434/v1"
+        )
+        assert embedder.model == "nomic-embed-text"
+        assert embedder.encoder.name == "cl100k_base"
+
+    def test_unrecognized_model_sends_configured_model_to_api(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        embedder = OpenAIEmbedder(
+            model="nomic-embed-text", base_url="http://localhost:11434/v1"
+        )
+        with patch.object(
+            embedder.client.embeddings,
+            "create",
+            return_value=_embedding_response([[3.0, 4.0]]),
+        ) as mock_create:
+            embedder.embed("hello")
+        assert mock_create.call_count == 1
+        assert mock_create.call_args.kwargs["model"] == "nomic-embed-text"
+
+    def test_explicit_encoding_name_preserves_unrecognized_model(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        embedder = OpenAIEmbedder(
+            model="custom-embed-model", encoding_name="cl100k_base"
+        )
+        assert embedder.model == "custom-embed-model"
+        assert embedder.encoder.name == "cl100k_base"
+
+    def test_unrecognized_model_logs_tokenization_fallback_warning(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        with caplog.at_level(logging.WARNING):
+            OpenAIEmbedder(
+                model="nomic-embed-text", base_url="http://localhost:11434/v1"
+            )
+        assert "nomic-embed-text" in caplog.text
+        assert "cl100k_base" in caplog.text
+        assert "text-embedding-ada-002" not in caplog.text

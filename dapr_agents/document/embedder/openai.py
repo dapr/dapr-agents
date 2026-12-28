@@ -69,13 +69,13 @@ class OpenAIEmbedder(OpenAIEmbeddingClient, EmbedderBase):
             try:
                 self.encoder: Encoding = tiktoken.encoding_for_model(self.model)
             except KeyError:
-                # Fallback to default encoding and model
+                # Fall back to cl100k_base for tokenization without overwriting
+                # self.model (which may be a newer, Azure, or compatible model).
                 logger.warning(
-                    f"Model '{self.model}' not recognized. "
-                    "Defaulting to 'cl100k_base' encoding and 'text-embedding-ada-002' model."
+                    f"Model '{self.model}' not recognized by tiktoken. "
+                    "Defaulting to 'cl100k_base' encoding for tokenization."
                 )
                 self.encoder = tiktoken.get_encoding("cl100k_base")
-                self.model = "text-embedding-ada-002"
 
     def _tokenize_text(self, text: str) -> List[int]:
         """Tokenizes the input text using the specified encoding."""
