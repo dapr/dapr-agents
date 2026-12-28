@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# 09 — Agents as Tools
+# 08 — Agents as Tools
 
 This example demonstrates how one `DurableAgent` can call another as a
 **synchronous child workflow tool**.  The calling agent's LLM picks the tool,
@@ -34,21 +34,15 @@ Two scenarios are provided:
 
 ## In-Process Scenario
 
-Both agents share one Dapr sidecar.  Sam is passed directly as a `DurableAgent`
-instance in Frodo's `tools` list and is auto-converted to an `AgentWorkflowTool`.
+The in-process wiring is code-only: pass Sam — a `DurableAgent` instance —
+directly in Frodo's `tools` list and the framework auto-converts it to an
+`AgentWorkflowTool` (see the `tools=[sam]` snippet under
+[Key APIs](#key-apis) below).  Because both agents share one process and one
+Dapr sidecar, no multi-app Dapr run file is required.
 
-```bash
-cd examples/09-agents-as-tools
-dapr run -f dapr-in-process.yaml
-```
-
-Trigger Frodo:
-
-```bash
-curl -X POST http://localhost:8001/agent/run \
-  -H "Content-Type: application/json" \
-  -d '{"task": "How many lembas breads do we have left? Ask Sam."}'
-```
+> The runnable code shipped with this example implements the **cross-app**
+> scenario below.  To run the in-process variant, host both agents in a single
+> Dapr app using the `tools=[sam]` wiring from Key APIs.
 
 ## Cross-App Scenario
 
@@ -57,7 +51,7 @@ shared registry (`USE_REGISTRY=1`, the default) or you can wire them explicitly
 with `agent_to_tool`.
 
 ```bash
-cd examples/09-agents-as-tools
+cd examples/08-agents-as-tools
 dapr run -f dapr-cross-app.yaml
 ```
 
