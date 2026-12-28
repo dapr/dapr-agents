@@ -44,20 +44,22 @@ class PyMuPDFReader(ReaderBase):
 
         file_path = str(file_path)
         doc = pymupdf.open(file_path)
-        total_pages = len(doc)
-        documents = []
+        try:
+            total_pages = len(doc)
+            documents = []
 
-        for page_num, page in enumerate(doc.pages):
-            text = page.get_text()
-            metadata = {
-                "file_path": file_path,
-                "page_number": page_num + 1,
-                "total_pages": total_pages,
-            }
-            if additional_metadata:
-                metadata.update(additional_metadata)
+            for page_num, page in enumerate(doc.pages()):
+                text = page.get_text()
+                metadata = {
+                    "file_path": file_path,
+                    "page_number": page_num + 1,
+                    "total_pages": total_pages,
+                }
+                if additional_metadata:
+                    metadata.update(additional_metadata)
 
-            documents.append(Document(text=text.strip(), metadata=metadata))
+                documents.append(Document(text=text.strip(), metadata=metadata))
 
-        doc.close()
-        return documents
+            return documents
+        finally:
+            doc.close()
