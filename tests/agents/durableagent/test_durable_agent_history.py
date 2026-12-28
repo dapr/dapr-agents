@@ -778,23 +778,19 @@ class TestDurableAgent:
             (SystemExit(2), "SystemExit: 2"),
             (asyncio.CancelledError("stopped"), "CancelledError: stopped"),
             (BaseException("panic"), "BaseException: panic"),
+            (KeyboardInterrupt("stopped"), "KeyboardInterrupt: stopped"),
         ],
     )
     def test_run_tool_reports_errors_that_are_not_exceptions(
         self, basic_durable_agent, error, description
     ):
-        """An escaping SystemExit would stop the worker; others would hang the run."""
+        """If they escaped, they would stop the worker or leave the run waiting."""
         result = self._run_tool_raising(basic_durable_agent, error)
 
         assert result["tool_call_id"] == "call_123"
         assert result["content"] == (
             f"Error executing tool 'FailingTool': {description}"
         )
-
-    def test_run_tool_lets_keyboard_interrupt_through(self, basic_durable_agent):
-        """An interrupt is meant for the process, not for the model."""
-        with pytest.raises(KeyboardInterrupt):
-            self._run_tool_raising(basic_durable_agent, KeyboardInterrupt())
 
     def test_run_tool_unwraps_kwargs_for_mcp_tools(
         self, basic_durable_agent, mock_tool
