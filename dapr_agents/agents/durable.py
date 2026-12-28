@@ -4784,6 +4784,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             AgentError: If tool arguments contain invalid JSON, or if the
                 resolved tool is a ``WorkflowContextInjectedTool`` (which
                 cannot run inside an activity — see the guard below).
+            KeyboardInterrupt: If raised while the tool runs; it is not
+                turned into a tool message.
         """
         tool_call = payload.get("tool_call", {})
         fn_name = tool_call["function"]["name"]
@@ -4830,9 +4832,13 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         try:
             result = self._run_asyncio_task(_execute_tool())
             logger.debug(f"Tool {fn_name} returned: {result} (type: {type(result)})")
-        except Exception as exc:
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
             # Ensure we always return a tool result, even on failure
             # This prevents orphaned tool_call_ids that would break conversation history and tool call validations by the LLM provider.
+            # Not just Exception: an escaping SystemExit stops the worker for every run, and others
+            # (e.g. asyncio.CancelledError) leave this run waiting forever.
             logger.exception(
                 f"Error executing tool '{fn_name}' with tool_call_id '{tool_call.get('id') if isinstance(tool_call, dict) else tool_call}': {exc}"
             )
