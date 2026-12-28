@@ -121,7 +121,7 @@ The project uses pytest for testing. To run tests:
 uv run pytest
 
 # Run specific test file
-uv run pytest tests/test_random_orchestrator.py
+uv run pytest tests/test_hooks.py
 
 # Run tests with coverage
 uv run pytest --cov=dapr_agents
@@ -222,8 +222,7 @@ uv run pytest -m "integration and ollama" -v -k test_01_llm_client --timeout=300
 When `OLLAMA_ENDPOINT` is set, the test framework:
 
 1. Returns a dummy `"ollama"` API key instead of requiring `OPENAI_API_KEY`
-2. Swaps the Dapr `llm-provider.yaml` component to use `conversation.openai` pointing at the Ollama endpoint
-3. Resolves `{{OLLAMA_MODEL}}` and `{{OLLAMA_ENDPOINT}}` in the component YAML via the existing env-template resolver
+2. Uses the quickstarts' `llm-provider.yaml` component, which targets `conversation.openai` and reads `OLLAMA_MODEL` and `OLLAMA_ENDPOINT` from the environment through `envRef`
 
 Tests marked with `@pytest.mark.ollama` are the subset validated to work with small local models. These include basic LLM calls, agent tool calling, memory, durable agents, workflows, and hot-reload config change tests.
 
@@ -484,11 +483,6 @@ See [Workflow versioning](https://docs.dapr.io/developing-applications/building-
 in the Dapr docs.
 
 
-### Using the env-template resolver
+### Component environment variables
 
-For Dapr component files that reference environment variables (e.g., `{{OPENAI_API_KEY}}` or `${{OPENAI_API_KEY}}`), use the helper to render a temporary resources folder and pass it to Dapr:
-```bash
-dapr run --resources-path $(quickstarts/resolve_env_templates.py quickstarts/01-dapr-agents-fundamentals/components) -- python 03_durable_agent.py
-```
-
-The helper scans only `.yaml`/`.yml` files (non-recursive), replaces placeholders with matching env var values, writes processed files to a temp directory, and prints that directory path.
+Dapr components read environment variables through `envRef` — for example, `quickstarts/resources/llm-provider.yaml` reads `OLLAMA_MODEL` and `OLLAMA_ENDPOINT` from the environment. No template-resolution step is needed before `dapr run`.
