@@ -11,9 +11,12 @@
 # limitations under the License.
 #
 
+import sys
 from datetime import datetime
+from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from dapr_agents.document.fetcher.arxiv import ArxivFetcher
 
@@ -42,3 +45,77 @@ class TestArxivFetcherFormatDate:
         fetcher = ArxivFetcher()
         with pytest.raises(ValueError, match="Invalid date value"):
             fetcher._format_date("20241332")
+
+
+def _fake_result():
+    result = MagicMock()
+    result.entry_id = "http://arxiv.org/abs/1234.5678v1"
+    result.title = "A Title: With Punctuation"
+    result.authors = []
+    result.published = datetime(2024, 1, 1)
+    result.updated = datetime(2024, 1, 1)
+    result.primary_category = "cs.AI"
+    result.categories = ["cs.AI"]
+    result.pdf_url = "https://arxiv.org/pdf/1234.5678v1"
+    result.summary = " summary "
+    result.get_short_id.return_value = "1234.5678v1"
+    return result
+
+
+@pytest.fixture
+def fake_arxiv(monkeypatch):
+    """Stand in for the arxiv package, exposing only its Client-based API."""
+    module = MagicMock()
+    module.Search.return_value = MagicMock(spec=[])
+    module.Client.return_value.results.return_value = iter([_fake_result()])
+    monkeypatch.setitem(sys.modules, "arxiv", module)
+    return module
+
+
+class TestArxivFetcherClientApi:
+    """Search and download use the current arxiv API (no network)."""
+
+    def test_search_fetches_results_through_client(self, fake_arxiv):
+        documents = ArxivFetcher().search("agents")
+        assert [doc.text for doc in documents] == ["summary"]
+
+    def test_search_by_id_fetches_result_through_client(self, fake_arxiv):
+        document = ArxivFetcher().search_by_id("1234.5678")
+        assert document is not None
+        assert document.text == "summary"
+
+    def test_download_saves_pdf_from_pdf_url(self, fake_arxiv, monkeypatch, tmp_path):
+        get = MagicMock()
+        get.return_value.content = b"%PDF-1.7"
+        monkeypatch.setattr("requests.get", get)
+
+        metadata = ArxivFetcher().search_by_id(
+            "1234.5678", download=True, dirpath=tmp_path
+        )
+
+        saved = tmp_path / "1234.5678v1.A_Title__With_Punctuation.pdf"
+        assert metadata["file_path"] == str(saved)
+        assert saved.read_bytes() == b"%PDF-1.7"
+        get.assert_called_once_with("https://arxiv.org/pdf/1234.5678v1", timeout=60)
+
+    @pytest.mark.parametrize(
+        "error, content",
+        [
+            (requests.HTTPError("404"), b"%PDF-1.7"),
+            (None, b"<html>Try again later</html>"),
+        ],
+    )
+    def test_failed_download_reports_no_file(
+        self, fake_arxiv, monkeypatch, tmp_path, error, content
+    ):
+        get = MagicMock()
+        get.return_value.raise_for_status.side_effect = error
+        get.return_value.content = content
+        monkeypatch.setattr("requests.get", get)
+
+        metadata = ArxivFetcher().search_by_id(
+            "1234.5678", download=True, dirpath=tmp_path
+        )
+
+        assert "file_path" not in metadata
+        assert list(tmp_path.iterdir()) == []
