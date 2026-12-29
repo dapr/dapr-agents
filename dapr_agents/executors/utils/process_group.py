@@ -11,7 +11,7 @@
 # limitations under the License.
 #
 
-"""Run a command together with every process it starts."""
+"""Run a command in a process group of its own."""
 
 import asyncio
 import contextlib
@@ -20,6 +20,9 @@ import signal
 from subprocess import CompletedProcess
 from typing import Sequence
 
+# Seconds to wait for the rest of a killed command's output.
+_DRAIN_TIMEOUT = 1
+
 
 async def run_in_process_group(
     cmd: Sequence[str], timeout: float
@@ -27,8 +30,8 @@ async def run_in_process_group(
     """
     Run *cmd* in its own process group and capture its output.
 
-    On a timeout or a cancellation the whole group is killed, so processes that
-    *cmd* started do not outlive the call.
+    On a timeout or a cancellation the whole group is killed. A process that moved
+    to another group is not, and on Windows only *cmd* itself is.
 
     Args:
         cmd: Command list to execute.
@@ -55,8 +58,16 @@ async def run_in_process_group(
 
 
 async def _kill_process_group(leader: asyncio.subprocess.Process) -> None:
-    """Kill the group that *leader* started and wait for *leader* to exit."""
-    # start_new_session makes the leader's PID the ID of its group.
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(leader.pid, signal.SIGKILL)
-    await leader.wait()
+    """Kill the group that *leader* started and let *leader* finish."""
+    # A failed kill must not replace the timeout or the cancellation.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if hasattr(os, "killpg"):
+            # start_new_session makes the leader's PID the ID of its group.
+            os.killpg(leader.pid, signal.SIGKILL)
+        else:  # Windows
+            leader.kill()
+    # Most Python versions finish a process only once its output is read to the end.
+    # A process that left the group can keep the output open, hence the limit.
+    with contextlib.suppress(asyncio.TimeoutError):
+        async with asyncio.timeout(_DRAIN_TIMEOUT):
+            await leader.communicate()
