@@ -25,7 +25,7 @@ text_to_speech = (
 
 # Create a request for TTS
 tts_request = AudioSpeechRequest(
-    model="tts-1", input=text_to_speech, voice="fable", response_format="mp3"
+    model="gpt-audio-1.5", input=text_to_speech, voice="fable", response_format="mp3"
 )
 
 # Generate the audio - returns a byte string
