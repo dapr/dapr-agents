@@ -175,3 +175,25 @@ class TestValidateResponse:
         text = str(exc_info.value)
         assert "_SingleField" in text
         assert "not parseable as JSON" in text
+
+
+class TestGenerateRequestFunctionCall:
+    @pytest.mark.parametrize("provider", ["claude", "anthropic", "Claude"])
+    def test_claude_and_anthropic_use_flat_tool_choice(self, provider: str):
+        params = StructureHandler.generate_request(
+            _SingleField, llm_provider=provider, structured_mode="function_call"
+        )
+        assert len(params["tools"]) == 1
+        assert params["tools"][0]["name"] == "_SingleField"
+        assert "input_schema" in params["tools"][0]
+        assert params["tool_choice"] == {"type": "tool", "name": "_SingleField"}
+
+    def test_openai_keeps_nested_function_tool_choice(self):
+        params = StructureHandler.generate_request(
+            _SingleField, llm_provider="openai", structured_mode="function_call"
+        )
+        assert len(params["tools"]) == 1
+        assert params["tool_choice"] == {
+            "type": "function",
+            "function": {"name": "_SingleField"},
+        }
