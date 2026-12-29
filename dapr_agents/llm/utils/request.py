@@ -95,11 +95,11 @@ class RequestHandler:
         # Initialize an empty list to store the normalized messages
         normalized_messages = []
 
-        # Use a queue to process messages iteratively and handle nested structures
-        queue = [messages]
+        # Use a stack (DFS) to flatten nested iterables while preserving order.
+        stack: List[Any] = [messages]
 
-        while queue:
-            msg = queue.pop(0)
+        while stack:
+            msg = stack.pop()
             if isinstance(msg, str):
                 normalized_messages.append({"role": "user", "content": msg})
             elif isinstance(msg, BaseMessage):
@@ -111,8 +111,10 @@ class RequestHandler:
                         f"Unrecognized role '{role}'. Supported roles are 'user', 'assistant', 'tool', or 'system'."
                     )
                 normalized_messages.append(msg)
-            elif isinstance(msg, Iterable) and not isinstance(msg, (str, dict)):
-                queue.extend(msg)
+            elif isinstance(msg, Iterable) and not isinstance(
+                msg, (bytes, bytearray, memoryview)
+            ):
+                stack.extend(reversed(list(msg)))
             else:
                 raise ValueError(f"Unsupported message format: {type(msg)}")
         return normalized_messages
