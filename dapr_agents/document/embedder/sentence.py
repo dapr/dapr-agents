@@ -61,37 +61,27 @@ class SentenceTransformerEmbedder(EmbedderBase):
                 "Install it using `pip install sentence-transformers`."
             )
 
-        # Determine whether to load from cache or download
-        model_path = (
-            self.cache_dir
-            if self.cache_dir and os.path.exists(self.cache_dir)
-            else self.model
-        )
+        # A model saved directly in cache_dir is loaded from there. Otherwise cache_dir
+        # is the download cache, which keeps each model in its own subdirectory.
+        model_path = self.model
+        if self.cache_dir and any(
+            os.path.isfile(os.path.join(self.cache_dir, name))
+            for name in ("modules.json", "config.json")
+        ):
+            model_path = self.cache_dir
+
         # Attempt to load the model
         try:
-            if os.path.exists(model_path):
-                logger.info(
-                    f"Loading SentenceTransformer model from local path: {model_path}"
-                )
-            else:
-                logger.info(f"Downloading SentenceTransformer model: {self.model}")
-                if self.cache_dir:
-                    logger.info(f"Model will be cached to: {self.cache_dir}")
+            logger.info(f"Loading SentenceTransformer model: {model_path}")
             self.client: SentenceTransformer = SentenceTransformer(
-                model_name_or_path=model_path, device=self.device
+                model_name_or_path=model_path,
+                device=self.device,
+                cache_folder=self.cache_dir,
             )
             logger.info("Model loaded successfully.")
         except Exception as e:
             logger.error(f"Failed to load SentenceTransformer model: {e}")
             raise
-        # Save to cache directory if downloaded
-        if (
-            model_path == self.model
-            and self.cache_dir
-            and not os.path.exists(self.cache_dir)
-        ):
-            logger.info(f"Saving the downloaded model to: {self.cache_dir}")
-            self.client.save(self.cache_dir)
 
     def embed(
         self, input: Union[str, List[str]]
