@@ -751,8 +751,22 @@ class AgentRunner(WorkflowRunner):
                     f"AgentPubSubConfig missing agent topic for handler {handler.__name__}"
                 )
 
-            schemas = meta.get("message_schemas") or []
-            message_model = schemas[0] if schemas else None
+            schemas = list(meta.get("message_schemas") or [])
+            # Leave message_model unset when multiple Union schemas exist so
+            # _collect_message_bindings() preserves all schemas from _message_router_data.
+            message_model = schemas[0] if len(schemas) == 1 else None
+            dead_letter_topic = meta.get("dead_letter_topic")
+            decorator_topic = meta.get("topic")
+            if (
+                decorator_topic
+                and decorator_topic != topic
+                and dead_letter_topic == f"{decorator_topic}_DEAD"
+            ):
+                # Do not forward a DLQ auto-derived from a decorator topic this runner ignores.
+                dead_letter_topic = None
+            payload_filter = meta.get("payload_filter")
+            model_filter = meta.get("model_filter")
+            mapper = meta.get("mapper")
 
             # Use the agent's registered workflow name so schedule_new_workflow
             # resolves to the correct Dapr registration (e.g. "frodo_agent_workflow").
@@ -767,6 +781,11 @@ class AgentRunner(WorkflowRunner):
                     pass
 
                 _stub.__name__ = registered_name
+                if meta:
+                    copied_meta = dict(meta)
+                    if schemas:
+                        copied_meta["message_schemas"] = schemas
+                    _stub._message_router_data = copied_meta  # type: ignore[attr-defined]
                 named_handler: Any = _stub
             else:
                 named_handler = handler
@@ -777,6 +796,10 @@ class AgentRunner(WorkflowRunner):
                     topic=topic,
                     handler_fn=named_handler,
                     message_model=message_model,
+                    dead_letter_topic=dead_letter_topic,
+                    payload_filter=payload_filter,
+                    model_filter=model_filter,
+                    mapper=mapper,
                 )
             )
 
