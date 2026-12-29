@@ -122,3 +122,139 @@ def test_unwire_pubsub_clears_wired_topics():
         runner._wire_pubsub_routes(agent=agent, **_WIRE_KWARGS)
 
     assert mock_register.call_count == 2
+
+
+def test_build_pubsub_specs_preserves_router_meta_and_union_schemas():
+    from typing import Union
+
+    from dapr_agents.workflow.utils.registration import _collect_message_bindings
+
+    class _OtherMessage(BaseModel):
+        count: int
+
+    def _payload_filter(payload, ctx):
+        return True
+
+    def _model_filter(model, ctx):
+        return True
+
+    def _mapper(model, ctx):
+        return model
+
+    class _WrappedAgent:
+        name = "wrapped-agent"
+        agent_workflow_name = "custom_agent_wf"
+        broadcast_workflow_name = "custom_broadcast_wf"
+
+        @message_router(
+            message_model=Union[_Message, _OtherMessage],
+            dead_letter_topic="direct-dlq",
+            payload_filter=_payload_filter,
+            model_filter=_model_filter,
+            mapper=_mapper,
+        )
+        def handle_direct(self, message) -> None: ...
+
+        @message_router(
+            message_model=_Message,
+            broadcast=True,
+            dead_letter_topic="bcast-dlq",
+            payload_filter=_payload_filter,
+            model_filter=_model_filter,
+            mapper=_mapper,
+        )
+        def handle_broadcast(self, message: _Message) -> None: ...
+
+    agent = _WrappedAgent()
+    original_meta = dict(agent.handle_direct._message_router_data)
+    config = AgentPubSubConfig(
+        pubsub_name="pubsub",
+        agent_topic="direct-topic",
+        broadcast_topic="broadcast-topic",
+    )
+    runner = _make_runner()
+
+    specs = runner._build_pubsub_specs(agent, config)
+    by_topic = {s.topic: s for s in specs}
+
+    direct = by_topic["direct-topic"]
+    assert direct.handler_fn.__name__ == "custom_agent_wf"
+    assert direct.message_model is None
+    assert direct.dead_letter_topic == "direct-dlq"
+    assert direct.payload_filter is _payload_filter
+    assert direct.model_filter is _model_filter
+    assert direct.mapper is _mapper
+    assert (
+        direct.handler_fn._message_router_data
+        is not agent.handle_direct._message_router_data
+    )
+
+    bcast = by_topic["broadcast-topic"]
+    assert bcast.handler_fn.__name__ == "custom_broadcast_wf"
+    assert bcast.message_model is _Message
+    assert bcast.dead_letter_topic == "bcast-dlq"
+    assert bcast.payload_filter is _payload_filter
+    assert bcast.model_filter is _model_filter
+    assert bcast.mapper is _mapper
+
+    bindings = _collect_message_bindings(targets=[], routes=specs)
+    bindings_by_topic = {b.topic: b for b in bindings}
+    assert bindings_by_topic["direct-topic"].schemas == [_Message, _OtherMessage]
+    assert bindings_by_topic["direct-topic"].dead_letter_topic == "direct-dlq"
+    assert bindings_by_topic["direct-topic"].payload_filter is _payload_filter
+    assert bindings_by_topic["direct-topic"].model_filter is _model_filter
+    assert bindings_by_topic["direct-topic"].mapper is _mapper
+
+    assert bindings_by_topic["broadcast-topic"].schemas == [_Message]
+    assert bindings_by_topic["broadcast-topic"].dead_letter_topic == "bcast-dlq"
+    # Original decorator metadata must not be mutated.
+    assert agent.handle_direct._message_router_data == original_meta
+
+
+def test_build_pubsub_specs_unwrapped_union_parity():
+    from typing import Union
+
+    from dapr_agents.workflow.utils.registration import _collect_message_bindings
+
+    class _OtherMessage(BaseModel):
+        count: int
+
+    class _UnwrappedAgent:
+        name = "unwrapped-agent"
+
+        @message_router(
+            message_model=Union[_Message, _OtherMessage],
+            dead_letter_topic="dlq",
+        )
+        def handle_direct(self, message) -> None: ...
+
+    config = AgentPubSubConfig(pubsub_name="pubsub", agent_topic="direct-topic")
+    runner = _make_runner()
+
+    specs = runner._build_pubsub_specs(_UnwrappedAgent(), config)
+    assert len(specs) == 1
+    assert specs[0].message_model is None
+    assert specs[0].dead_letter_topic == "dlq"
+    bindings = _collect_message_bindings(targets=[], routes=specs)
+    assert bindings[0].schemas == [_Message, _OtherMessage]
+    assert bindings[0].dead_letter_topic == "dlq"
+
+
+def test_build_pubsub_specs_drops_derived_dlq_from_ignored_decorator_topic():
+    class _TopicAgent:
+        name = "topic-agent"
+        agent_workflow_name = "topic_wf"
+
+        @message_router(topic="x", message_model=_Message)
+        def handle_x(self, message: _Message) -> None: ...
+
+        @message_router(topic="y", message_model=_Message)
+        def handle_y(self, message: _Message) -> None: ...
+
+    config = AgentPubSubConfig(pubsub_name="pubsub", agent_topic="real-topic")
+    runner = _make_runner()
+
+    specs = runner._build_pubsub_specs(_TopicAgent(), config)
+    assert len(specs) == 2
+    assert all(s.topic == "real-topic" for s in specs)
+    assert all(s.dead_letter_topic is None for s in specs)
