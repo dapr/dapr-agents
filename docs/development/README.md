@@ -463,6 +463,9 @@ or later, and `DurableAgent` refuses to start on an older one.
   input, and an activity scheduled by old code that runs after an upgrade receives the old
   input. Change inputs additively (new optional fields), and keep a removed activity registered
   while old instances may still schedule it.
+- **Keep activity inputs under 2 MB.** Dapr's Scheduler refuses an activity whose input is over
+  2,097,152 bytes, and the run then waits for ever instead of failing, whatever the sidecar's
+  `--max-body-size`. `tool/results.py` keeps the tool results of a turn below that.
 - **Removing old code.** Delete the old branch of a patch once `dapr workflow list` shows no
   instance started before the patch, and keep the `is_patched` line. Remove a version once no
   instance runs on it. During a rolling upgrade, a new instance can stall on a replica that still
