@@ -212,6 +212,8 @@ class ArxivFetcher(FetcherBase):
             logger.info(f"Downloading paper to {file_path}")
             response = requests.get(result.pdf_url, timeout=60)
             response.raise_for_status()
+            if not response.content.startswith(b"%PDF"):
+                raise ValueError(f"{result.pdf_url} did not return a PDF")
             file_path.write_bytes(response.content)
             return str(file_path)
         except Exception as e:

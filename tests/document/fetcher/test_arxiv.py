@@ -16,6 +16,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from dapr_agents.document.fetcher.arxiv import ArxivFetcher
 
@@ -86,7 +87,7 @@ class TestArxivFetcherClientApi:
     def test_download_saves_pdf_from_pdf_url(self, fake_arxiv, monkeypatch, tmp_path):
         get = MagicMock()
         get.return_value.content = b"%PDF-1.7"
-        monkeypatch.setattr("dapr_agents.document.fetcher.arxiv.requests.get", get)
+        monkeypatch.setattr("requests.get", get)
 
         metadata = ArxivFetcher().search_by_id(
             "1234.5678", download=True, dirpath=tmp_path
@@ -96,3 +97,25 @@ class TestArxivFetcherClientApi:
         assert metadata["file_path"] == str(saved)
         assert saved.read_bytes() == b"%PDF-1.7"
         get.assert_called_once_with("https://arxiv.org/pdf/1234.5678v1", timeout=60)
+
+    @pytest.mark.parametrize(
+        "error, content",
+        [
+            (requests.HTTPError("404"), b"%PDF-1.7"),
+            (None, b"<html>Try again later</html>"),
+        ],
+    )
+    def test_failed_download_reports_no_file(
+        self, fake_arxiv, monkeypatch, tmp_path, error, content
+    ):
+        get = MagicMock()
+        get.return_value.raise_for_status.side_effect = error
+        get.return_value.content = content
+        monkeypatch.setattr("requests.get", get)
+
+        metadata = ArxivFetcher().search_by_id(
+            "1234.5678", download=True, dirpath=tmp_path
+        )
+
+        assert "file_path" not in metadata
+        assert list(tmp_path.iterdir()) == []
