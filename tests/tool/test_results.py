@@ -18,9 +18,11 @@ from typing import Any, Dict, List
 
 import pytest
 
-from dapr_agents.tool.results import MAX_TURN_BYTES, shorten_replies
+from dapr_agents.tool.results import SHORTENED_TURN_BYTES, shorten_replies
 
 HUGE = "".join(f"row {i}, " for i in range(300_000))
+#: Six JSON bytes per character, so it is shortened in more than one step.
+HUGE_CHINESE = "".join(chr(0x4E00 + i % 20_000) for i in range(600_000))
 
 
 def _reply(content: Any, call_id: str = "c1") -> Dict[str, Any]:
@@ -36,12 +38,14 @@ def test_turn_of_almost_the_limit_is_left_alone():
     assert shorten_replies(replies) == replies
 
 
-def test_marker_says_exactly_which_characters_are_missing():
-    [reply] = shorten_replies([_reply(HUGE)])
+@pytest.mark.parametrize("text", [HUGE, HUGE_CHINESE])
+def test_marker_says_exactly_which_characters_are_missing(text):
+    [reply] = shorten_replies([_reply(text)])
     head, rest = reply["content"].split("\n[... characters ")
-    start, end = rest.split(f" of {len(HUGE)} ")[0].split(" to ")
-    assert head == HUGE[: int(start)]
-    assert rest.endswith("...]\n" + HUGE[int(end) :])
+    start, end = rest.split(f" of {len(text)} ")[0].split(" to ")
+    tail = rest.split(" ...]\n")[1]
+    assert head and head == text[: int(start)]
+    assert tail and tail == text[int(end) :]
 
 
 def test_small_results_survive_next_to_a_huge_one():
@@ -63,11 +67,11 @@ def test_only_text_is_shortened(content):
 @pytest.mark.parametrize("char", ["x", "漢", "😀", "\ud800", '"'])
 def test_turn_fits_whatever_its_characters_cost_in_json(char):
     replies = [_reply(char * 600_000, f"c{i}") for i in range(4)]
-    assert _turn_bytes(shorten_replies(replies)) <= MAX_TURN_BYTES
+    assert _turn_bytes(shorten_replies(replies)) <= SHORTENED_TURN_BYTES
 
 
 def test_a_thousand_long_replies_fit_in_call_order():
     replies = [_reply("漢" * 5_000, f"c{i}") for i in range(1_000)]
     shortened = shorten_replies(replies)
-    assert _turn_bytes(shortened) <= MAX_TURN_BYTES
+    assert _turn_bytes(shortened) <= SHORTENED_TURN_BYTES
     assert [r["tool_call_id"] for r in shortened] == [f"c{i}" for i in range(1_000)]

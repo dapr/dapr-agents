@@ -74,12 +74,13 @@ def _tool_replies(prompt: List[Dict[str, Any]]) -> List[str]:
     return [m["content"] for m in prompt if m["role"] == "tool"]
 
 
-def test_a_normal_result_reaches_the_model_whole():
+def test_a_normal_result_reaches_the_model_whole(caplog):
     llm = _ScriptedLLM([_call("Export", size=1_000_000), _answer()])
 
     _Sidecar(_agent(llm)).run("export")
 
     assert _tool_replies(llm.prompts[-1]) == [ROWS[:1_000_000]]
+    assert "shortened the tool results" not in caplog.text
 
 
 def test_a_turn_dapr_cannot_carry_is_shortened(caplog):
