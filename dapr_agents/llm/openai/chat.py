@@ -43,6 +43,8 @@ import os
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MODEL = "gpt-5.4"
+
 
 class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
     """
@@ -70,13 +72,13 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
     def validate_and_initialize(cls, values: Dict[str, Any]) -> Dict[str, Any]:
         """
         Ensure `.model` is always set.  If unset, fall back to `azure_deployment`
-        or default to `"gpt-4o"`.
+        or default to `DEFAULT_MODEL`.
         """
         env_model = os.environ.get("OPENAI_MODEL")
         if env_model:
             values["model"] = env_model
         elif not values.get("model"):
-            values["model"] = values.get("azure_deployment", "gpt-4o")
+            values["model"] = values.get("azure_deployment", DEFAULT_MODEL)
         return values
 
     def model_post_init(self, __context: Any) -> None:
@@ -206,7 +208,9 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
         # 3) Normalize messages + merge client/prompty defaults
         params = {"messages": RequestHandler.normalize_chat_messages(messages)}
         if self.prompty:
-            params = {**self.prompty.model.parameters.model_dump(), **params, **kwargs}
+            # Newer models reject `max_tokens` even when it is null, so leave nulls out
+            defaults = self.prompty.model.parameters.model_dump(exclude_none=True)
+            params = {**defaults, **params, **kwargs}
         else:
             params.update(kwargs)
 

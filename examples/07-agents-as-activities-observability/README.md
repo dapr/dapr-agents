@@ -85,7 +85,7 @@ Note: The temporary resources folder will be automatically deleted when the Dapr
 
 ### Option 2: Direct Component Configuration
 
-You can directly update the API keys in the respective component files:
+You can directly create or replace the respective component files:
 
 1. For OpenAI ([resources/openai.yaml](resources/openai.yaml)):
 ```yaml
@@ -98,6 +98,8 @@ spec:
   metadata:
     - name: key
       value: "YOUR_OPENAI_API_KEY"
+    - name: model
+      value: gpt-5.4-mini
 ```
 
 2. For NVIDIA:

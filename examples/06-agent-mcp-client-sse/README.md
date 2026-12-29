@@ -62,7 +62,7 @@ Note: The temporary resources folder will be automatically deleted when the Dapr
 
 ### Option 2: Direct Component Configuration
 
-You can directly update the `key` in [resources/openai.yaml](resources/openai.yaml):
+Replace the contents of [resources/openai.yaml](resources/openai.yaml) with:
 ```yaml
 apiVersion: dapr.io/v1alpha1
 kind: Component
@@ -73,6 +73,8 @@ spec:
   metadata:
     - name: key
       value: "YOUR_OPENAI_API_KEY"
+    - name: model
+      value: gpt-5.4-mini
 ```
 
 Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key.

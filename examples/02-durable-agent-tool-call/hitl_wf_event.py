@@ -74,7 +74,7 @@ async def main():
         role="Operations Assistant",
         goal="Help the user manage data.",
         instructions=["Use delete_old_data when asked to clean up or remove data."],
-        llm=OpenAIChatClient(model="gpt-4o-mini"),
+        llm=OpenAIChatClient(model="gpt-5.4-mini"),
         tools=[delete_old_data],
         hooks=Hooks(before_tool_call=[before_tool]),
         # No AgentApprovalConfig pubsub_name — request is held in memory only.

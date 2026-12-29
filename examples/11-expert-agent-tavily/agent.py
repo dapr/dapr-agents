@@ -41,7 +41,7 @@ def build_agent() -> DurableAgent:
         role="Expert assistant with live web context",
         goal="Answer user questions using fresh web context.",
         instructions=INSTRUCTIONS,
-        llm=OpenAIChatClient(model="gpt-4o-mini"),
+        llm=OpenAIChatClient(model="gpt-5.4-mini"),
         memory=AgentMemoryConfig(
             store=ConversationDaprStateMemory(store_name="conversationstore"),
         ),

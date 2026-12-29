@@ -45,6 +45,8 @@ from dapr_agents.types.message import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MODEL = "openai/gpt-5.4"
+
 
 class LiteLLMChatClient(LiteLLMClientBase, ChatClientBase):
     """
@@ -55,17 +57,17 @@ class LiteLLMChatClient(LiteLLMClientBase, ChatClientBase):
     single interface.
 
     Configure the model with the ``provider/model`` naming convention
-    (e.g. ``anthropic/claude-sonnet-4-6``, ``openai/gpt-4o``).
+    (e.g. ``anthropic/claude-sonnet-4-6``, ``openai/gpt-5.4``).
 
     Model resolution order:
     1. Explicit ``model`` parameter during initialization.
     2. ``LITELLM_MODEL`` environment variable.
-    3. Default fallback: ``openai/gpt-4o``.
+    3. Default fallback: ``DEFAULT_MODEL``.
     """
 
     model: Optional[str] = Field(
         default=None,
-        description="LiteLLM model identifier (e.g. 'openai/gpt-4o').",
+        description="LiteLLM model identifier (e.g. 'openai/gpt-5.4').",
     )
     prompty: Optional[Prompty] = Field(default=None)
     prompt_template: Optional[PromptTemplateBase] = Field(default=None)
@@ -76,7 +78,7 @@ class LiteLLMChatClient(LiteLLMClientBase, ChatClientBase):
     def validate_and_initialize(cls, values: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(values, dict) and not values.get("model"):
             values = dict(values)
-            values["model"] = os.environ.get("LITELLM_MODEL") or "openai/gpt-4o"
+            values["model"] = os.environ.get("LITELLM_MODEL") or DEFAULT_MODEL
         return values
 
     def model_post_init(self, __context: Any) -> None:

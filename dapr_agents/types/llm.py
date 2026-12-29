@@ -350,6 +350,10 @@ class OpenAIChatCompletionParams(OpenAIParamsBase):
     Specific settings for the Chat Completion endpoint.
     """
 
+    max_completion_tokens: Optional[int] = Field(
+        None,
+        description="Maximum number of tokens to generate. Newer models take this instead of max_tokens.",
+    )
     logit_bias: Optional[Dict[Union[str, int], float]] = Field(
         None, description="Modify likelihood of specified tokens"
     )
