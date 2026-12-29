@@ -23,7 +23,7 @@ audio_file_path = "speech.mp3"
 
 # Create a transcription request
 transcription_request = AudioTranscriptionRequest(
-    model="whisper-1", file=audio_file_path
+    model="gpt-transcribe", file=audio_file_path
 )
 
 ############
@@ -34,7 +34,7 @@ transcription_request = AudioTranscriptionRequest(
 #     audio_bytes = f.read()
 #
 # transcription_request = AudioTranscriptionRequest(
-#     model="whisper-1",
+#     model="gpt-transcribe",
 #     file=audio_bytes,  # File as bytes
 #     language="en"  # Optional: Specify the language of the audio
 # )
