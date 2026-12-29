@@ -64,7 +64,24 @@ rm -rf "$temp_resources_folder"
 
 ### Option 2: Direct Component Configuration
 
-Edit `resources/openai.yaml` and replace the `value` for `name: key` with your API key. Avoid committing secrets back to source control.
+Replace the contents of [resources/openai.yaml](resources/openai.yaml) with:
+```yaml
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: openai
+spec:
+  type: conversation.openai
+  metadata:
+    - name: key
+      value: "YOUR_OPENAI_API_KEY"
+    - name: model
+      value: gpt-5.4-mini
+```
+
+Replace `YOUR_OPENAI_API_KEY` with your actual OpenAI API key.
+
+Avoid committing secrets back to source control.
 
 ### Additional Components
 
