@@ -112,7 +112,7 @@ spec:
     - name: key
       envRef: OPENAI_API_KEY
     - name: model
-      value: "gpt-4o-mini"
+      value: "gpt-5.4"
 ```
 
 > **Note:** In production, you should store sensitive information like API keys in secrets by using a dedicated secret store.

@@ -63,7 +63,7 @@ def _get_agent_and_runner() -> tuple[DurableAgent, AgentRunner]:
                 team_name="default",
             ),
             execution=AgentExecutionConfig(max_iterations=3),
-            llm=OpenAIChatClient(model="gpt-4o-mini"),
+            llm=OpenAIChatClient(model="gpt-5.4-mini"),
         )
         _runner = AgentRunner()
         _runner.workflow(_agent)

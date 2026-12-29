@@ -144,7 +144,7 @@ Get-Content .env | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Ob
 
 ### Option 2: Direct Component Configuration
 
-You can directly update the `key` in [resources/openai.yaml](resources/openai.yaml):
+Replace the contents of [resources/openai.yaml](resources/openai.yaml) with:
 ```yaml
 apiVersion: dapr.io/v1alpha1
 kind: Component
@@ -156,7 +156,7 @@ spec:
     - name: key
       value: "YOUR_OPENAI_API_KEY"
     - name: model
-      value: gpt-4-turbo
+      value: gpt-5.4
     - name: cacheTTL
       value: 10m
 ```

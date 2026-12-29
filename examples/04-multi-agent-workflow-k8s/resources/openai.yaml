@@ -28,4 +28,4 @@ spec:
   - name: endpoint
     value: "{{OPENAI_BASE_URL}}"
   - name: model
-    value: gpt-4o-mini
+    value: gpt-5.4

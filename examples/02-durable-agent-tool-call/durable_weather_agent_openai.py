@@ -38,7 +38,7 @@ async def main():
             "Respond clearly and helpfully to weather-related questions.",
             "Use tools when appropriate to fetch weather data.",
         ],
-        llm=OpenAIChatClient(model="gpt-4o-mini"),
+        llm=OpenAIChatClient(model="gpt-5.4-mini"),
         tools=tools,
     )
     # Create an AgentRunner to execute the workflow

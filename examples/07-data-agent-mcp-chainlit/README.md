@@ -60,7 +60,7 @@ spec:
   - name: key
     envRef: OPENAI_API_KEY
   - name: model
-    value: gpt-4o-mini
+    value: gpt-5.4-mini
 ```
 
 Set the variable in your `.env` file (created in the next section) and Dapr will pick it up automatically.

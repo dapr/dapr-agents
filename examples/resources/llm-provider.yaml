@@ -22,4 +22,4 @@ spec:
   - name: key
     envRef: OPENAI_API_KEY
   - name: model
-    value: gpt-4.1-2025-04-14
+    value: gpt-5.4

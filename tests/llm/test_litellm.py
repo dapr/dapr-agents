@@ -108,7 +108,7 @@ def _fake_stream_chunks(texts=("Hel", "lo")):
 
 def test_litellm_client_default_model():
     client = LiteLLMChatClient()
-    assert client.model == "openai/gpt-4o"
+    assert client.model == "openai/gpt-5.4"
     assert client.provider == "litellm"
     assert client.api == "chat"
     assert client.client is None
@@ -134,7 +134,7 @@ def test_litellm_client_explicit_model_overrides_env():
 def test_litellm_client_empty_env_model_uses_default():
     with patch.dict(os.environ, {"LITELLM_MODEL": ""}, clear=False):
         client = LiteLLMChatClient()
-        assert client.model == "openai/gpt-4o"
+        assert client.model == "openai/gpt-5.4"
 
 
 def test_litellm_client_model_validate_does_not_mutate_input():
