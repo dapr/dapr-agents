@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import asyncio
+import contextvars
 
 import pytest
 from opentelemetry import context as context_api
@@ -135,6 +136,9 @@ def _agent_spans(exporter: InMemorySpanExporter) -> List[ReadableSpan]:
 
 def _run(wrapper: WorkflowRunWrapper, runner: _Runner) -> None:
     wrapper(_Runner.run_workflow, runner, (_Agent().workflow, {"task": "hi"}), {})
+
+
+_REAL_STORE_CONTEXT = WorkflowRunWrapper._store_context
 
 
 @pytest.fixture(autouse=True)
@@ -483,8 +487,15 @@ class TestAsyncSuppression:
         assert spans[0].attributes["workflow.operation"] == "run_and_wait"
 
     def test_async_monitor_preserves_activity_span_parentage(
-        self, tracer: Any, exporter: InMemorySpanExporter
+        self,
+        tracer: Any,
+        exporter: InMemorySpanExporter,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # Undo the autouse stub: this test exercises the real context storage.
+        monkeypatch.setattr(
+            WorkflowRunWrapper, "_store_context", staticmethod(_REAL_STORE_CONTEXT)
+        )
         run_wrapper = WorkflowRunWrapper(tracer)
         monitor_wrapper = WorkflowMonitorWrapper(tracer)
 
@@ -516,7 +527,10 @@ class TestAsyncSuppression:
                 # Run the activity in a separate thread with no ambient OTel
                 # context so it must resolve the stored workflow context.
                 await asyncio.to_thread(
-                    wrapped_activity, SimpleNamespace(instance_id=instance_id), {}
+                    contextvars.Context().run,
+                    wrapped_activity,
+                    SimpleNamespace(instance_id=instance_id),
+                    {},
                 )
                 return instance_id
 
