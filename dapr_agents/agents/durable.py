@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import functools
 import inspect
@@ -40,6 +41,10 @@ from cachetools import LRUCache
 from os import getenv
 from dapr_agents.tool.utils.function_calling import sanitize_openai_tool_name
 import dapr.ext.workflow as wf
+
+# The SDK has no public decoder. ``json.loads`` keeps the marker it writes into
+# dataclass results, so their text would not be the one the workflow body got.
+from dapr.ext.workflow._durabletask.internal.shared import from_json
 
 from dapr_agents.agents.orchestration import (
     OrchestrationStrategy,
@@ -83,7 +88,11 @@ from dapr_agents.agents.configs import (
     WorkflowRetryPolicy,
     AgentObservabilityConfig,
 )
-from dapr_agents.agents.conversation import Transcript, fold_conversation
+from dapr_agents.agents.conversation import (
+    Transcript,
+    fold_conversation,
+    recorded_tool_results,
+)
 from dapr_agents.agents.prompting import AgentProfileConfig
 from dapr_agents.agents.schemas import (
     AgentWorkflowMessage,
@@ -117,6 +126,7 @@ from dapr_agents.types import (
     DaprWorkflowStatus,
     LLMChatResponse,
     MessageContent,
+    ToolError,
     UserMessage,
     ToolMessage,
     AssistantMessage,
@@ -130,6 +140,7 @@ from dapr_agents.types.streaming import (
 )
 from dapr_agents.types.tools import ToolExecutionRecord, ToolExecutionStatus
 from dapr_agents.tool.headers import with_tool_call_headers
+from dapr_agents.tool.result_tools import ToolResultLookup, lookup_note, result_ref
 from dapr_agents.tool.results import MAX_TURN_BYTES, shorten_replies
 from dapr_agents.tool.utils.serialization import serialize_tool_result
 from dapr_agents.workflow.decorators import message_router, workflow_entry
@@ -172,6 +183,9 @@ _HISTORY_CONVERSATION_PATCH = "history-conversation"
 # ponytail: bounded by instance count, not bytes. A miss only costs one
 # history fetch, so lower it (or add a byte budget) if conversations are large.
 _CONVERSATION_CACHE_SIZE = 256
+
+# The workflow instance whose ``run_tool`` activity is running the current tool.
+_current_instance_id: ContextVar[str] = ContextVar("dapr_agents_current_instance_id")
 
 
 def _get_framework_from_registry(
@@ -478,6 +492,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         # be enabled and a session stream_context must be present for the tool
         # to do anything useful.
         self._register_builtin_tools()
+        self._register_tool_result_tools()
 
         grpc_options = getattr(self, "workflow_grpc_options", None)
         apply_grpc_options(grpc_options)
@@ -4336,14 +4351,35 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         This changes what the next ``call_llm`` receives, not which activities run
         or their order, so it needs no patch.
         """
+        max_chars = self.execution.max_tool_result_chars
+        if max_chars is not None:
+            return shorten_replies(replies, max_chars, lookup_note)
         shortened = shorten_replies(replies)
         if shortened != replies and not ctx.is_replaying:
             logger.warning(
                 f"Agent '{self.name}' shortened the tool results of one turn: together "
                 f"they take more than {MAX_TURN_BYTES} bytes, the most one workflow "
-                f"step can carry (instance={ctx.instance_id}). Let the tool return less."
+                f"step can carry (instance={ctx.instance_id}). Let the tool return "
+                "less, or set AgentExecutionConfig.max_tool_result_chars to let the "
+                "LLM look up the rest."
             )
         return shortened
+
+    def _find_tool_result(self, ref: str) -> str:
+        """The full tool result ``ref`` names, from the run that calls the current tool."""
+        results = recorded_tool_results(
+            self._instance_history(_current_instance_id.get()),
+            self._activity_name(self.run_tool),
+            from_json,
+        )
+        for text in results:
+            if result_ref(text) == ref:
+                return text
+        raise ToolError(
+            f"The history of this run has no full result with ref {ref}. What a "
+            "hook or a user supplied can't be looked up. If the tool only reads "
+            "data, call it again and ask for less."
+        )
 
     def _instance_history(self, instance_id: str) -> List[Any]:
         """Committed history events of ``instance_id``, with payloads, from the sidecar."""
@@ -4359,6 +4395,13 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 raise AgentError(
                     "Rebuilding a conversation from workflow history needs a "
                     "Dapr runtime of 1.17 or later."
+                ) from exc
+            if callable(code) and code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                raise AgentError(
+                    f"The workflow history of instance {instance_id} is larger than "
+                    "one gRPC message may be. Raise the limit with "
+                    "WorkflowGrpcOptions(max_receive_message_length=...) and the "
+                    "sidecar's --max-body-size."
                 ) from exc
             raise
 
@@ -4483,6 +4526,20 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 continue
             if self.tool_executor.get_tool(name) is None:
                 self.tool_executor.register_tool(factory(self))
+
+    def _register_tool_result_tools(self) -> None:
+        """Install the tools that look up the rest of a shortened tool result."""
+        max_chars = self.execution.max_tool_result_chars
+        if max_chars is None:
+            return
+        if self.execution.orchestration_mode or self.executor is not None:
+            logger.warning(
+                f"Agent '{self.name}' ignores max_tool_result_chars: orchestrators "
+                "and executors don't use it."
+            )
+            return
+        for tool in ToolResultLookup(self._find_tool_result, max_chars).tools():
+            self.tool_executor.register_tool(tool)
 
     # ------------------------------------------------------------------
     # Streaming helpers
@@ -4841,6 +4898,7 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
             )
 
         async def _execute_tool() -> Any:
+            _current_instance_id.set(self._history_instance_id(ctx, payload))
             # Set inside the coroutine, so the tool call's own task sees the
             # headers however _run_asyncio_task runs it. A failure deriving
             # them fails this tool call like any other tool error.

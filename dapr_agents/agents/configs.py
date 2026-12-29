@@ -45,6 +45,7 @@ from dapr_agents.agents.constants import (
     AGENT_DEFAULT_MAX_ITERATIONS,
     AGENT_DEFAULT_TOOL_CHOICE,
     AGENT_DEFAULT_TOOL_EXECUTION_MODE,
+    MIN_TOOL_RESULT_CHARS,
 )
 from dapr_agents.agents.schemas import (
     AgentWorkflowEntry,
@@ -346,6 +347,13 @@ def _validate_positive_int(v: int) -> int:
     return v
 
 
+def _validate_max_tool_result_chars(v: int) -> int:
+    """Ensure a shortened tool result has room for more than its marker."""
+    if _validate_positive_int(v) < MIN_TOOL_RESULT_CHARS:
+        raise ValueError(f"Value must be at least {MIN_TOOL_RESULT_CHARS}, got {v}")
+    return v
+
+
 def _validate_tool_execution_mode(v: str) -> ToolExecutionMode:
     """Validate that the tool execution mode is a known ``ToolExecutionMode`` value."""
     try:
@@ -571,6 +579,10 @@ class BuiltinTool(StrEnum):
     ASK_USER: Pauses the workflow to ask the human a question over the
         session's stream and resumes with their answer. Requires
         ``streaming=True`` and is skipped for orchestrators.
+
+    The tools that look up shortened results are not listed here: setting
+    ``AgentExecutionConfig.max_tool_result_chars`` adds them, because neither is
+    of use without the other.
     """
 
     ASK_USER = "ask_user"
@@ -654,6 +666,17 @@ class AgentExecutionConfig:
             ``None``, the runner/server picks a topology-safe default per mode.
         builtin_tools: Optional list of built-in tools to register. Each name must
             match a member of ``BuiltinTool``. Defaults to an empty list.
+        max_tool_result_chars: Optional limit in characters on each tool result
+            the LLM sees. A longer result is shortened to its start and end, and
+            the agent gets two more tools, ``read_tool_result`` and
+            ``search_tool_result``, to look up the rest in the run's workflow
+            history. ``before_tool_call`` hooks also see these two tools. A
+            lookup reads the whole history, so raise the limit in
+            ``WorkflowGrpcOptions`` for runs whose history exceeds 4 MB. At
+            least 1,000. With ``None`` (default) the LLM gets full results,
+            unless those of one turn take more than about 2 MB together: then
+            they are shortened and the rest can't be looked up. Not used by
+            orchestrators and by agents with an ``executor``.
     """
 
     # TODO: add a forceFinalAnswer field in case max_iterations is near/reached. Or do we have a conclusion baked in by default? Do we want this to derive a conclusion by default?
@@ -680,6 +703,7 @@ class AgentExecutionConfig:
     # only when both are true and the agent is not an orchestrator. Names are
     # validated against ``BuiltinTool`` in ``__post_init__``.
     builtin_tools: Optional[List[str]] = field(default_factory=list)
+    max_tool_result_chars: Optional[int] = None
 
     def __init__(
         self,
@@ -693,6 +717,7 @@ class AgentExecutionConfig:
         streaming: Optional[bool] | _Unset = _UNSET,
         stream_listener: Optional[Dict[str, Any]] | _Unset = _UNSET,
         builtin_tools: Optional[List[str]] | _Unset = _UNSET,
+        max_tool_result_chars: Optional[int] | _Unset = _UNSET,
     ) -> None:
         """Initialize execution fields with public defaults.
 
@@ -716,6 +741,7 @@ class AgentExecutionConfig:
         self.streaming = _resolve_unset(streaming, False)
         self.stream_listener = _resolve_unset(stream_listener, None)
         self.builtin_tools = _resolve_unset(builtin_tools, [])
+        self.max_tool_result_chars = _resolve_unset(max_tool_result_chars, None)
 
         provided_values = locals()
         self._explicitly_set_fields = frozenset(
@@ -901,6 +927,13 @@ class AgentExecutionConfig:
                 target_type=List[str],
                 setter=lambda obj, v: setattr(obj, "builtin_tools", v),
                 getter=lambda: instantiated_config.builtin_tools,
+            ),
+            "max_tool_result_chars": config_utils.ConfigFieldDescriptor(
+                target_type=Optional[int],
+                setter=lambda obj, v: setattr(obj, "max_tool_result_chars", v),
+                getter=lambda: instantiated_config.max_tool_result_chars,
+                pre_validator=_validate_integral,
+                validator=_validate_max_tool_result_chars,
             ),
         }
 

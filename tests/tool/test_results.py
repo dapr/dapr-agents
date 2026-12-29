@@ -71,3 +71,20 @@ def test_a_thousand_long_replies_fit_in_call_order():
     shortened = shorten_replies(replies)
     assert _turn_bytes(shortened) <= MAX_TURN_BYTES
     assert [r["tool_call_id"] for r in shortened] == [f"c{i}" for i in range(1_000)]
+
+
+def test_each_result_keeps_to_the_limit_it_is_given():
+    short, long = _reply("x" * 1_000, "c1"), _reply(HUGE, "c2")
+    kept, shortened = shorten_replies([short, long], max_chars=1_000)
+    assert kept == short
+    assert 990 <= len(shortened["content"]) <= 1_000
+
+
+def test_marker_carries_the_note_about_the_full_result():
+    [reply] = shorten_replies([_reply(HUGE)], 1_000, lambda text: f" {len(text)}!")
+    assert f"guess what is missing. {len(HUGE)}! ...]" in reply["content"]
+
+
+def test_a_limit_does_not_let_a_turn_grow_too_large():
+    replies = [_reply("漢" * 5_000, f"c{i}") for i in range(1_000)]
+    assert _turn_bytes(shorten_replies(replies, max_chars=4_000)) <= MAX_TURN_BYTES

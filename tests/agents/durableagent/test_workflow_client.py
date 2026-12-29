@@ -18,6 +18,7 @@ from typing import Any, List, Optional
 from unittest.mock import MagicMock, create_autospec
 
 import dapr.ext.workflow as wf
+import grpc
 import pytest
 
 from dapr_agents.agents.configs import (
@@ -35,6 +36,7 @@ from dapr_agents.agents.executors import (
 from dapr_agents.hooks import Hooks
 from dapr_agents.storage.daprstores.stateservice import StateStoreService
 from dapr_agents.tool.workflow import agent_to_tool
+from dapr_agents.types import AgentError
 from tests.agents.durableagent.test_durable_executor import (  # noqa: F401
     patch_dapr_check,
     setup_env,
@@ -187,6 +189,21 @@ class TestSuppliedWorkflowClient:
         assert agent._instance_history("wf-1") == ["started"]
         durabletask_client.get_instance_history.assert_called_once_with("wf-1")
         assert default_client_calls == []
+
+    def test_history_larger_than_one_message_names_the_setting(self):
+        class TooLarge(grpc.RpcError):
+            def code(self) -> grpc.StatusCode:
+                return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+        fake = _FakeWorkflowClient()
+        fake.client._DaprWorkflowClient__obj = MagicMock()
+        fake.client._DaprWorkflowClient__obj.get_instance_history.side_effect = (
+            TooLarge()
+        )
+        agent = _make_agent(workflow_client=fake.client)
+
+        with pytest.raises(AgentError, match="WorkflowGrpcOptions"):
+            agent._instance_history("wf-1")
 
     def test_approval_event_goes_through_supplied_client(self, default_client_calls):
         fake = _FakeWorkflowClient()
