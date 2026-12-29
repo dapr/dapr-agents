@@ -45,6 +45,7 @@ from dapr_agents.observability.wrappers.workflow_task import (
     WorkflowActivityRegistrationWrapper,
 )
 from dapr_agents.observability.wrappers.workflow import (
+    WORKFLOW_RUN_SUPPRESSION_KEY,
     WorkflowMonitorWrapper,
     WorkflowRunWrapper,
 )
@@ -429,3 +430,81 @@ class TestAsyncRootTiming:
         (span,) = _agent_spans(exporter)
         assert span.attributes is not None
         assert span.attributes[ROOT] is True
+
+
+class TestAsyncSuppression:
+    def test_async_monitor_suppresses_nested_run_wrapper_and_detaches(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        seen_suppression: List[Any] = []
+        run_wrapper = WorkflowRunWrapper(tracer)
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        class _NestedRunner:
+            name = "agent"
+
+            def run_workflow(
+                self, workflow: Any, input: Any = None, **kwargs: Any
+            ) -> str:
+                seen_suppression.append(
+                    context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY)
+                )
+                return "ok"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                return run_wrapper(
+                    _NestedRunner.run_workflow, self, (workflow, input), kwargs
+                )
+
+        runner = _NestedRunner()
+        coroutine = monitor_wrapper(
+            _NestedRunner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+        # Returning the unawaited coroutine must not leave suppression leaked.
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
+
+        result = asyncio.run(coroutine)
+        assert result == "ok"
+        assert seen_suppression == [True]
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
+
+        spans = _agent_spans(exporter)
+        assert len(spans) == 1
+        assert spans[0].attributes is not None
+        assert spans[0].attributes["workflow.operation"] == "run_and_wait"
+
+    def test_async_monitor_detaches_suppression_on_error(self, tracer: Any) -> None:
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        class _FailingRunner:
+            name = "agent"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is True
+                raise RuntimeError("boom")
+
+        runner = _FailingRunner()
+        coroutine = monitor_wrapper(
+            _FailingRunner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(coroutine)
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
