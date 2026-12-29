@@ -292,11 +292,15 @@ def normalize_tool_choice(tool_choice: Any) -> Any:
     represent `tool_choice` as a bare string (`"auto"`, `"any"`, `"none"`),
     but Anthropic always requires an object: `{"type": "auto"}`,
     `{"type": "any"}`, `{"type": "none"}`, or `{"type": "tool", "name": ...}`.
+    Anthropic has no `"required"` type, so `"required"` (`ToolChoice.REQUIRED`)
+    is sent as its equivalent, `{"type": "any"}`.
     Dict values (e.g. from structured-output injection or a caller forcing a
     specific tool) are already in Anthropic's shape and are passed through
     unchanged.
     """
     if isinstance(tool_choice, str):
+        if tool_choice == "required":
+            return {"type": "any"}
         return {"type": tool_choice}
     return tool_choice
 
