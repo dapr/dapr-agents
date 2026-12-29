@@ -675,8 +675,10 @@ class AgentExecutionConfig:
             ``WorkflowGrpcOptions`` for runs whose history exceeds 4 MB. At
             least 1,000. With ``None`` (default) the LLM gets full results,
             unless those of one turn take more than about 2 MB together: then
-            they are shortened and the rest can't be looked up. Not used by
-            orchestrators and by agents with an ``executor``.
+            they are shortened and the rest can't be looked up. Neither can the
+            rest of what a hook supplied with ``Skip`` or a user answered to
+            ``ask_user``. Not used by orchestrators and by agents with an
+            ``executor``.
     """
 
     # TODO: add a forceFinalAnswer field in case max_iterations is near/reached. Or do we have a conclusion baked in by default? Do we want this to derive a conclusion by default?

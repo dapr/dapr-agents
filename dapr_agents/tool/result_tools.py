@@ -138,7 +138,7 @@ class ToolResultLookup:
         pattern = _any_of(phrases)
         total = sum(1 for _ in pattern.finditer(text))
         first = islice(pattern.finditer(text), max_matches)
-        # At most a third on each side leaves room for the match itself.
+        # At most a third on each side leaves a third for the match itself.
         excerpts = _excerpts(text, first, min(context, self._room // 3))
         shown = _fitting(excerpts, self._room)
         return (
@@ -153,14 +153,28 @@ class ToolResultLookup:
 
 
 def _any_of(phrases: List[str]) -> re.Pattern[str]:
-    """Finds each phrase as it is, and as it is spelled in a structured result."""
-    spellings = dict.fromkeys([*phrases, *map(_with_json_escapes, phrases)])
-    return re.compile("|".join(map(re.escape, spellings)), re.IGNORECASE)
+    """
+    Finds each phrase as it is, and as it is written in a structured result.
+
+    Those are recorded as JSON, which writes a quote as ``\\"`` and "ü" as ``\\u00fc``.
+    """
+    quoted = [json.dumps(phrase, ensure_ascii=False)[1:-1] for phrase in phrases]
+    texts = [*phrases, *quoted]
+    patterns = dict.fromkeys([*map(re.escape, texts), *map(_in_ascii, texts)])
+    return re.compile("|".join(patterns), re.IGNORECASE)
 
 
-def _with_json_escapes(phrase: str) -> str:
-    """Structured results are recorded as JSON, which writes "ü" as "\\u00fc"."""
-    return "".join(c if c.isascii() else json.dumps(c)[1:-1] for c in phrase)
+def _in_ascii(text: str) -> str:
+    """Matches ``text`` with JSON escapes for its non-ASCII characters."""
+    return "".join(re.escape(c) if c.isascii() else _escape_of(c) for c in text)
+
+
+def _escape_of(char: str) -> str:
+    """Matches the JSON escape of ``char``, which is another one for "Ü" than for "ü"."""
+    cases = (char, char.lower(), char.upper())
+    # Without duplicates: they double the time of a near miss with every character.
+    escapes = dict.fromkeys(json.dumps(case)[1:-1] for case in cases)
+    return f"(?:{'|'.join(map(re.escape, escapes))})"
 
 
 def _excerpts(

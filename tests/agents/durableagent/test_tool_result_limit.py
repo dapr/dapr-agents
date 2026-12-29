@@ -19,6 +19,7 @@ import sys
 import textwrap
 from types import SimpleNamespace
 from typing import Any, Dict, List, Sequence, Set
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,6 +29,7 @@ from dapr_agents.agents.configs import (
     ToolExecutionMode,
 )
 from dapr_agents.agents.durable import DurableAgent
+from dapr_agents.agents.executors import AgentExecutorBase
 from dapr_agents.tool.base import AgentTool
 from dapr_agents.tool.result_tools import result_ref
 from dapr_agents.tool.results import MAX_TURN_BYTES
@@ -154,6 +156,16 @@ def test_orchestrators_get_no_lookup_tools(caplog):
     assert "ignores max_tool_result_chars" in caplog.text
 
 
+def test_agents_with_an_executor_get_no_lookup_tools(caplog):
+    agent = DurableAgent(
+        name="A",
+        executor=Mock(spec=AgentExecutorBase),
+        execution=AgentExecutionConfig(max_tool_result_chars=2_000),
+    )
+    assert not LOOKUP_TOOLS & _tool_names(agent)
+    assert "ignores max_tool_result_chars" in caplog.text
+
+
 def test_a_tool_of_the_same_name_is_refused():
     def read_tool_result() -> str:
         """Mine."""
@@ -174,8 +186,9 @@ def test_recorded_results_are_read_from_real_history_protos():
         """
         import dataclasses, json
         import dapr.ext.workflow._durabletask.internal.helpers as h
-        from dapr.ext.workflow._durabletask.internal.shared import from_json, to_json
+        from dapr.ext.workflow._durabletask.internal.shared import to_json
         from dapr_agents.agents.conversation import recorded_tool_results
+        from dapr_agents.agents.durable import from_json
 
         @dataclasses.dataclass
         class Page:
@@ -190,6 +203,8 @@ def test_recorded_results_are_read_from_real_history_protos():
             h.new_child_workflow_completed_event(1, to_json(mcp)),
             h.new_child_workflow_completed_event(2, to_json(Page(7))),
             h.new_child_workflow_completed_event(3, to_json(mcp_without_flag)),
+            h.new_task_scheduled_event(4, "tool_with_workflow_context", "{}"),
+            h.new_task_completed_event(4, to_json({"rows": 9})),
         ]
         print(json.dumps(list(recorded_tool_results(events, "run_tool", from_json))))
         """
@@ -203,4 +218,5 @@ def test_recorded_results_are_read_from_real_history_protos():
         '{"id": 7}',
         '{"content": [{"type": "text", "text": "from mcp"}], '
         '"structuredContent": {"result": "from mcp"}}',
+        '{"rows": 9}',
     ]

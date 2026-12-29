@@ -100,8 +100,9 @@ def test_search_finds_any_of_the_phrases():
     assert found.endswith("--- offset 0\none\n--- offset 8\nthree")
 
 
-def test_phrases_are_plain_text():
-    assert _search("a.c abc", "a.c").startswith("[1 matches")
+@pytest.mark.parametrize("phrase", ["a.c", r"\\server"])
+def test_phrases_are_plain_text(phrase):
+    assert _search(r"a.c abc \\server", phrase).startswith("[1 matches")
 
 
 @pytest.mark.parametrize("max_matches", [0, 2])
@@ -115,10 +116,24 @@ def test_surroundings_of_neighbouring_matches_are_not_repeated():
     assert found.endswith("--- offset 4\n23a5b\n--- offset 6\nb78")
 
 
-@pytest.mark.parametrize("phrase", ["münchen", '"city": "München"', "漢字"])
+@pytest.mark.parametrize(
+    "phrase",
+    ['"city": "München"', "FÜR österreich", "漢字", '"paid"\nToday', r"C:\docs"],
+)
 def test_search_finds_text_that_json_spells_differently(phrase):
-    rows = {"city": "München", "sign": "漢字"}
+    rows = {
+        "city": "München",
+        "stamp": "für Österreich",
+        "sign": "漢字",
+        "note": 'Marked "paid"\ntoday',
+        "path": r"C:\docs",
+    }
     assert _search(serialize_tool_result(rows), phrase).startswith("[1 matches")
+
+
+def test_search_for_a_phrase_that_almost_matches_is_quick():
+    rows = {"text": "漢" * 99 + "字"}
+    assert _search(serialize_tool_result(rows), "漢" * 100).startswith("[0 matches")
 
 
 @pytest.mark.parametrize("context", [300, 100_000])
