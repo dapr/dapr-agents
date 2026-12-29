@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 import logging
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,7 @@ class ArxivFetcher(FetcherBase):
             sort_by=kwargs.get("sort_by", arxiv.SortCriterion.SubmittedDate),
             sort_order=kwargs.get("sort_order", arxiv.SortOrder.Descending),
         )
-        results = list(search.results())
+        results = list(arxiv.Client().results(search))
         logger.info(f"Found {len(results)} results for query: {query}")
 
         return self._process_results(results, download, dirpath, include_summary)
@@ -143,7 +144,7 @@ class ArxivFetcher(FetcherBase):
         logger.info(f"Searching for paper by ID: {content_id}")
         try:
             search = arxiv.Search(id_list=[content_id])
-            result = next(search.results(), None)
+            result = next(arxiv.Client().results(search), None)
             if not result:
                 logger.warning(f"No result found for ID: {content_id}")
                 return None
@@ -204,10 +205,14 @@ class ArxivFetcher(FetcherBase):
         """
         try:
             dirpath.mkdir(parents=True, exist_ok=True)
-            filename = result._get_default_filename()
+            title = re.sub(r"[^\w]", "_", result.title or "UNTITLED")
+            short_id = result.get_short_id().replace("/", "_")
+            filename = f"{short_id}.{title}.pdf"
             file_path = dirpath / filename
             logger.info(f"Downloading paper to {file_path}")
-            result.download_pdf(dirpath=str(dirpath), filename=filename)
+            response = requests.get(result.pdf_url, timeout=60)
+            response.raise_for_status()
+            file_path.write_bytes(response.content)
             return str(file_path)
         except Exception as e:
             logger.error(f"Failed to download paper {result.title}: {e}")
