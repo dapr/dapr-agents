@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import asyncio
+import contextvars
 
 import pytest
 from opentelemetry import context as context_api
@@ -45,6 +46,7 @@ from dapr_agents.observability.wrappers.workflow_task import (
     WorkflowActivityRegistrationWrapper,
 )
 from dapr_agents.observability.wrappers.workflow import (
+    WORKFLOW_RUN_SUPPRESSION_KEY,
     WorkflowMonitorWrapper,
     WorkflowRunWrapper,
 )
@@ -134,6 +136,9 @@ def _agent_spans(exporter: InMemorySpanExporter) -> List[ReadableSpan]:
 
 def _run(wrapper: WorkflowRunWrapper, runner: _Runner) -> None:
     wrapper(_Runner.run_workflow, runner, (_Agent().workflow, {"task": "hi"}), {})
+
+
+_REAL_STORE_CONTEXT = WorkflowRunWrapper._store_context
 
 
 @pytest.fixture(autouse=True)
@@ -429,3 +434,152 @@ class TestAsyncRootTiming:
         (span,) = _agent_spans(exporter)
         assert span.attributes is not None
         assert span.attributes[ROOT] is True
+
+
+class TestAsyncSuppression:
+    def test_async_monitor_suppresses_nested_run_wrapper_and_detaches(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        seen_suppression: List[Any] = []
+        run_wrapper = WorkflowRunWrapper(tracer)
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        class _NestedRunner:
+            name = "agent"
+
+            def run_workflow(
+                self, workflow: Any, input: Any = None, **kwargs: Any
+            ) -> str:
+                seen_suppression.append(
+                    context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY)
+                )
+                return "ok"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                return run_wrapper(
+                    _NestedRunner.run_workflow, self, (workflow, input), kwargs
+                )
+
+        runner = _NestedRunner()
+        coroutine = monitor_wrapper(
+            _NestedRunner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+        # Returning the unawaited coroutine must not leave suppression leaked.
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
+
+        result = asyncio.run(coroutine)
+        assert result == "ok"
+        assert seen_suppression == [True]
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
+
+        spans = _agent_spans(exporter)
+        assert len(spans) == 1
+        assert spans[0].attributes is not None
+        assert spans[0].attributes["workflow.operation"] == "run_and_wait"
+
+    def test_async_monitor_preserves_activity_span_parentage(
+        self,
+        tracer: Any,
+        exporter: InMemorySpanExporter,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Undo the autouse stub: this test exercises the real context storage.
+        monkeypatch.setattr(
+            WorkflowRunWrapper, "_store_context", staticmethod(_REAL_STORE_CONTEXT)
+        )
+        run_wrapper = WorkflowRunWrapper(tracer)
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        def call_llm(ctx: Any, payload: Any) -> str:
+            return "reply"
+
+        wrapped_activity = WorkflowActivityRegistrationWrapper(tracer)._wrap_activity(
+            call_llm
+        )
+
+        class _ParentingRunner:
+            name = "agent"
+
+            def run_workflow(
+                self, workflow: Any, input: Any = None, **kwargs: Any
+            ) -> str:
+                return "wf-parent-test"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                instance_id = run_wrapper(
+                    _ParentingRunner.run_workflow, self, (workflow, input), kwargs
+                )
+                # Run the activity in a separate thread with no ambient OTel
+                # context so it must resolve the stored workflow context.
+                await asyncio.to_thread(
+                    contextvars.Context().run,
+                    wrapped_activity,
+                    SimpleNamespace(instance_id=instance_id),
+                    {},
+                )
+                return instance_id
+
+        runner = _ParentingRunner()
+        asyncio.run(
+            monitor_wrapper(
+                _ParentingRunner.run_workflow_async,
+                runner,
+                (_Agent().workflow, {"task": "hi"}),
+                {},
+            )
+        )
+
+        monitor_spans = _agent_spans(exporter)
+        assert len(monitor_spans) == 1
+        monitor_span = monitor_spans[0]
+        all_spans = exporter.get_finished_spans()
+        activity_spans = [s for s in all_spans if s.name == "WorkflowActivity.call_llm"]
+        assert len(activity_spans) == 1
+        activity_span = activity_spans[0]
+        assert monitor_span.context is not None
+        assert activity_span.context is not None
+        assert activity_span.context.trace_id == monitor_span.context.trace_id
+        assert activity_span.parent is not None
+        assert activity_span.parent.span_id == monitor_span.context.span_id
+
+    def test_async_monitor_detaches_suppression_on_error(self, tracer: Any) -> None:
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        class _FailingRunner:
+            name = "agent"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is True
+                raise RuntimeError("boom")
+
+        runner = _FailingRunner()
+        coroutine = monitor_wrapper(
+            _FailingRunner.run_workflow_async,
+            runner,
+            (_Agent().workflow, {"task": "hi"}),
+            {},
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(coroutine)
+        assert context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY) is None
