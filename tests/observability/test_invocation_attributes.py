@@ -482,6 +482,67 @@ class TestAsyncSuppression:
         assert spans[0].attributes is not None
         assert spans[0].attributes["workflow.operation"] == "run_and_wait"
 
+    def test_async_monitor_preserves_activity_span_parentage(
+        self, tracer: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        run_wrapper = WorkflowRunWrapper(tracer)
+        monitor_wrapper = WorkflowMonitorWrapper(tracer)
+
+        def call_llm(ctx: Any, payload: Any) -> str:
+            return "reply"
+
+        wrapped_activity = WorkflowActivityRegistrationWrapper(tracer)._wrap_activity(
+            call_llm
+        )
+
+        class _ParentingRunner:
+            name = "agent"
+
+            def run_workflow(
+                self, workflow: Any, input: Any = None, **kwargs: Any
+            ) -> str:
+                return "wf-parent-test"
+
+            async def run_workflow_async(
+                self,
+                workflow: Any,
+                input: Any = None,
+                detach: bool = False,
+                **kwargs: Any,
+            ) -> str:
+                instance_id = run_wrapper(
+                    _ParentingRunner.run_workflow, self, (workflow, input), kwargs
+                )
+                # Run the activity in a separate thread with no ambient OTel
+                # context so it must resolve the stored workflow context.
+                await asyncio.to_thread(
+                    wrapped_activity, SimpleNamespace(instance_id=instance_id), {}
+                )
+                return instance_id
+
+        runner = _ParentingRunner()
+        asyncio.run(
+            monitor_wrapper(
+                _ParentingRunner.run_workflow_async,
+                runner,
+                (_Agent().workflow, {"task": "hi"}),
+                {},
+            )
+        )
+
+        monitor_spans = _agent_spans(exporter)
+        assert len(monitor_spans) == 1
+        monitor_span = monitor_spans[0]
+        all_spans = exporter.get_finished_spans()
+        activity_spans = [s for s in all_spans if s.name == "WorkflowActivity.call_llm"]
+        assert len(activity_spans) == 1
+        activity_span = activity_spans[0]
+        assert monitor_span.context is not None
+        assert activity_span.context is not None
+        assert activity_span.context.trace_id == monitor_span.context.trace_id
+        assert activity_span.parent is not None
+        assert activity_span.parent.span_id == monitor_span.context.span_id
+
     def test_async_monitor_detaches_suppression_on_error(self, tracer: Any) -> None:
         monitor_wrapper = WorkflowMonitorWrapper(tracer)
 

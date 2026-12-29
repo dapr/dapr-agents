@@ -140,7 +140,10 @@ class WorkflowRunWrapper:
                 return bound(*args, **kwargs)
             if context_api.get_value(WORKFLOW_RUN_SUPPRESSION_KEY):
                 bound = wrapped.__get__(instance, type(instance))
-                return bound(*args, **kwargs)
+                instance_id = bound(*args, **kwargs)
+                if instance_id:
+                    self._store_context(instance_id)
+                return instance_id
 
         arguments = bind_arguments(wrapped, instance, *args, **kwargs)
         workflow = arguments.get("workflow")
