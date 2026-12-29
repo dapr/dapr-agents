@@ -57,6 +57,14 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
     model: Optional[str] = Field(
         default=None, description="Model name or Azure deployment ID."
     )
+    reasoning_effort: Optional[str] = Field(
+        default=None,
+        description=(
+            "Reasoning effort sent with every request, such as 'none' or 'low'. "
+            "If unset, the model's own default applies. "
+            "Models differ in the values they accept."
+        ),
+    )
     prompty: Optional[Prompty] = Field(
         default=None, description="Optional Prompty instance for templating."
     )
@@ -178,7 +186,8 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
             response_format: Pydantic model (or list thereof) for structured output.
             structured_mode: “json” or “function_call” (non-stream only).
             stream:          if True, return an iterator of `LLMChatCandidateChunk`.
-            **kwargs:        any other LLM params (temperature, top_p, stream, etc.).
+            **kwargs:        any other LLM params (temperature, reasoning_effort, etc.);
+                             these override the client's settings.
 
         Returns:
             • `Iterator[LLMChatCandidateChunk]` if streaming
@@ -205,6 +214,8 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
 
         # 3) Normalize messages + merge client/prompty defaults
         params = {"messages": RequestHandler.normalize_chat_messages(messages)}
+        if self.reasoning_effort is not None:
+            params["reasoning_effort"] = self.reasoning_effort
         if self.prompty:
             params = {**self.prompty.model.parameters.model_dump(), **params, **kwargs}
         else:
