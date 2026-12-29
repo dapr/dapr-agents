@@ -108,10 +108,11 @@ def recorded_tool_results(
     events: Iterable[Any], run_tool_name: str, decode: Callable[[str], Any]
 ) -> Iterator[str]:
     """
-    The full text of every result a tool returned in a run.
+    The full text of every tool result a run's history holds.
 
     The workflow body gives the model the same text, or a shortened form of it.
-    What a hook supplied instead of a result, or a user answered, is not included.
+    What a hook supplied instead of a result, a user answered, or a tool computed
+    in its own workflow code is not included.
     ``run_tool`` activities record the finished reply. MCP tools, agents used as
     tools and tools that take the workflow context record their raw result, in a
     child workflow or an activity of their own. Other activities are included,

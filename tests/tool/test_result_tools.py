@@ -63,9 +63,8 @@ def test_lone_surrogates_have_a_ref():
 @pytest.mark.parametrize("phrase", ["a", "abcdefghij" * 10])
 def test_answers_are_not_shortened_again(phrase):
     found = _search(LETTERS, phrase, max_matches=5_000, context=5_000)
-    replies = [
-        {"role": "tool", "content": answer} for answer in (_read(LETTERS), found)
-    ]
+    part = _read(LETTERS, limit=5_000)
+    replies = [{"role": "tool", "content": answer} for answer in (part, found)]
     assert shorten_replies(replies, LIMIT, lookup_note) == replies
 
 
@@ -129,6 +128,10 @@ def test_search_finds_text_that_json_spells_differently(phrase):
         "path": r"C:\docs",
     }
     assert _search(serialize_tool_result(rows), phrase).startswith("[1 matches")
+
+
+def test_search_tells_sharp_s_from_ss():
+    assert _search("Masse: 3 kg, Maße: 5 cm", "MAße").startswith("[1 matches")
 
 
 def test_search_for_a_phrase_that_almost_matches_is_quick():

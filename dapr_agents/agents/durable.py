@@ -4377,8 +4377,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
                 return text
         raise ToolError(
             f"The history of this run has no full result with ref {ref}. What a "
-            "hook or a user supplied can't be looked up. If the tool only reads "
-            "data, call it again and ask for less."
+            "hook, a user or a tool's own workflow code supplied can't be looked "
+            "up. If the tool only reads data, call it again and ask for less."
         )
 
     def _instance_history(self, instance_id: str) -> List[Any]:

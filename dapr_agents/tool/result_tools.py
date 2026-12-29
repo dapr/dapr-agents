@@ -173,7 +173,10 @@ def _escape_of(char: str) -> str:
     """Matches the JSON escape of ``char``, which is another one for "Ü" than for "ü"."""
     cases = (char, char.lower(), char.upper())
     # Without duplicates: they double the time of a near miss with every character.
-    escapes = dict.fromkeys(json.dumps(case)[1:-1] for case in cases)
+    # Without ASCII: the upper case of "ß" is "SS", which any "ss" would match.
+    escapes = dict.fromkeys(
+        json.dumps(case)[1:-1] for case in cases if not case.isascii()
+    )
     return f"(?:{'|'.join(map(re.escape, escapes))})"
 
 

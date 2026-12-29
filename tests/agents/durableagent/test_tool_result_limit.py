@@ -205,6 +205,7 @@ def test_recorded_results_are_read_from_real_history_protos():
             h.new_child_workflow_completed_event(3, to_json(mcp_without_flag)),
             h.new_task_scheduled_event(4, "tool_with_workflow_context", "{}"),
             h.new_task_completed_event(4, to_json({"rows": 9})),
+            h.new_task_completed_event(5),
         ]
         print(json.dumps(list(recorded_tool_results(events, "run_tool", from_json))))
         """
@@ -219,4 +220,5 @@ def test_recorded_results_are_read_from_real_history_protos():
         '{"content": [{"type": "text", "text": "from mcp"}], '
         '"structuredContent": {"result": "from mcp"}}',
         '{"rows": 9}',
+        "null",
     ]
