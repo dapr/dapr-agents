@@ -191,10 +191,16 @@ class StructureHandler:
             )
 
             params["tools"] = [model_tool_format]
-            params["tool_choice"] = {
-                "type": "function",
-                "function": {"name": model_tool_format["function"]["name"]},
-            }
+            if llm_provider.lower() in ("claude", "anthropic"):
+                params["tool_choice"] = {
+                    "type": "tool",
+                    "name": model_tool_format["name"],
+                }
+            else:
+                params["tool_choice"] = {
+                    "type": "function",
+                    "function": {"name": model_tool_format["function"]["name"]},
+                }
             return params
 
         elif structured_mode == "json":
