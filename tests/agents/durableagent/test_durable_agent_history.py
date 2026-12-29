@@ -22,9 +22,10 @@ the old copy goes and this module takes its name.
 """
 
 from datetime import timedelta
+import asyncio
 import json
 import os
-from typing import Optional
+from typing import Any, Dict, Optional
 from unittest.mock import AsyncMock, Mock, patch, MagicMock
 
 import pytest
@@ -751,6 +752,45 @@ class TestDurableAgent:
         msg = str(exc_info.value)
         assert "mongodb_agent" in msg.lower()
         assert "DaprWorkflowContext" in msg or "workflow context" in msg.lower()
+
+    @staticmethod
+    def _run_tool_raising(agent: DurableAgent, error: BaseException) -> Dict[str, Any]:
+        """Run the ``run_tool`` activity for a tool that raises ``error``."""
+
+        def failing_tool() -> str:
+            """Always fails."""
+            raise error
+
+        agent.tool_executor.register_tool(failing_tool)
+        return agent.run_tool(
+            Mock(),
+            {
+                "tool_call": {
+                    "id": "call_123",
+                    "function": {"name": "FailingTool", "arguments": "{}"},
+                },
+            },
+        )
+
+    @pytest.mark.parametrize(
+        "error, description",
+        [
+            (SystemExit(2), "SystemExit: 2"),
+            (asyncio.CancelledError("stopped"), "CancelledError: stopped"),
+            (BaseException("panic"), "BaseException: panic"),
+            (KeyboardInterrupt("stopped"), "KeyboardInterrupt: stopped"),
+        ],
+    )
+    def test_run_tool_reports_errors_that_are_not_exceptions(
+        self, basic_durable_agent, error, description
+    ):
+        """If they escaped, they would stop the worker or leave the run waiting."""
+        result = self._run_tool_raising(basic_durable_agent, error)
+
+        assert result["tool_call_id"] == "call_123"
+        assert result["content"] == (
+            f"Error executing tool 'FailingTool': {description}"
+        )
 
     def test_run_tool_unwraps_kwargs_for_mcp_tools(
         self, basic_durable_agent, mock_tool

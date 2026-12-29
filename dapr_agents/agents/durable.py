@@ -4830,9 +4830,12 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
         try:
             result = self._run_asyncio_task(_execute_tool())
             logger.debug(f"Tool {fn_name} returned: {result} (type: {type(result)})")
-        except Exception as exc:
+        except BaseException as exc:
             # Ensure we always return a tool result, even on failure
             # This prevents orphaned tool_call_ids that would break conversation history and tool call validations by the LLM provider.
+            # Not just Exception: an escaping SystemExit or KeyboardInterrupt stops the worker for
+            # every run, and others (e.g. asyncio.CancelledError) leave this run waiting forever.
+            # A real Ctrl-C never gets here: Python raises it in the main thread, not in the worker's.
             logger.exception(
                 f"Error executing tool '{fn_name}' with tool_call_id '{tool_call.get('id') if isinstance(tool_call, dict) else tool_call}': {exc}"
             )
