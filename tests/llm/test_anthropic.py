@@ -27,6 +27,7 @@ from dapr_agents.llm.anthropic.client import (
     DEFAULT_TIMEOUT_SECONDS,
     AnthropicClientBase,
 )
+from dapr_agents.types.agent import ToolChoice
 from dapr_agents.types.exceptions import StructureError
 from dapr_agents.types.message import (
     AssistantMessage,
@@ -654,24 +655,36 @@ _WEATHER_TOOL = {
 }
 
 
+# Anthropic's Messages API accepts only the types auto, any, tool and none.
+# Every ToolChoice member must have an entry here, so a new member without an
+# Anthropic equivalent fails the test below instead of reaching the API.
+_ANTHROPIC_TOOL_CHOICE_TYPES = frozenset({"auto", "any", "tool", "none"})
+_ANTHROPIC_TOOL_CHOICE: dict[ToolChoice, dict[str, str]] = {
+    ToolChoice.AUTO: {"type": "auto"},
+    ToolChoice.ANY: {"type": "any"},
+    ToolChoice.REQUIRED: {"type": "any"},
+    ToolChoice.NONE: {"type": "none"},
+}
+
+
 @pytest.mark.parametrize(
-    "internal_value,expected",
-    [
-        ("auto", {"type": "auto"}),
-        ("any", {"type": "any"}),
-        ("none", {"type": "none"}),
-    ],
+    "internal_value",
+    [*ToolChoice, *(member.value for member in ToolChoice)],
+    ids=repr,
 )
 @patch("dapr_agents.llm.anthropic.client.Anthropic")
 def test_anthropic_generate_normalizes_string_tool_choice(
-    mock_anthropic_class, internal_value, expected
+    mock_anthropic_class, internal_value
 ):
     """dapr-agents' internal bare-string `tool_choice` (as produced by the
     agent execution config, e.g. `"auto"`) must be translated into the
     object shape the Anthropic Messages API requires
     (`{"type": "auto"}`, etc.); a bare string is rejected by the API with
-    `tool_choice: Input should be an object`.
+    `tool_choice: Input should be an object`. `"required"` has no Anthropic
+    type of its own and is sent as its equivalent, `{"type": "any"}`.
     """
+    expected = _ANTHROPIC_TOOL_CHOICE[ToolChoice(internal_value)]
+    assert expected["type"] in _ANTHROPIC_TOOL_CHOICE_TYPES
     sdk = MagicMock()
     sdk.messages.create.return_value = _fake_anthropic_response("ok")
     mock_anthropic_class.return_value = sdk
