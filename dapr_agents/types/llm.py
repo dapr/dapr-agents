@@ -683,15 +683,15 @@ class PromptyDefinition(BaseModel):
 
 
 class AudioSpeechRequest(BaseModel):
-    model: Optional[Literal["tts-1", "tts-1-hd"]] = Field(
+    model: Optional[str] = Field(
         "tts-1", description="TTS model to use. Defaults to 'tts-1'."
     )
     input: str = Field(
         ...,
         description="Text to generate audio for. If the input exceeds 4096 characters, it will be split into chunks.",
     )
-    voice: Optional[Literal["alloy", "echo", "fable", "onyx", "nova", "shimmer"]] = (
-        Field("alloy", description="Voice to use.")
+    voice: Optional[str] = Field(
+        "alloy", description="Voice to use. The model decides which ones exist."
     )
     response_format: Optional[Literal["mp3", "opus", "aac", "flac", "wav", "pcm"]] = (
         Field("mp3", description="Audio format.")
@@ -702,7 +702,7 @@ class AudioSpeechRequest(BaseModel):
 
 
 class AudioTranscriptionRequest(BaseModel):
-    model: Optional[Literal["whisper-1"]] = Field(
+    model: Optional[str] = Field(
         "whisper-1", description="Model to use. Defaults to 'whisper-1'."
     )
     file: Union[
@@ -777,7 +777,7 @@ class AudioTranscriptionRequest(BaseModel):
 
 
 class AudioTranslationRequest(BaseModel):
-    model: Optional[Literal["whisper-1"]] = Field(
+    model: Optional[str] = Field(
         "whisper-1", description="Model to use. Defaults to 'whisper-1'."
     )
     file: Union[
