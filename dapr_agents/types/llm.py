@@ -684,7 +684,8 @@ class PromptyDefinition(BaseModel):
 
 class AudioSpeechRequest(BaseModel):
     model: Optional[str] = Field(
-        "tts-1", description="TTS model to use. Defaults to 'tts-1'."
+        "gpt-audio-1.5",
+        description="Speech model to use. Defaults to 'gpt-audio-1.5'.",
     )
     input: str = Field(
         ...,
@@ -697,13 +698,16 @@ class AudioSpeechRequest(BaseModel):
         Field("mp3", description="Audio format.")
     )
     speed: Optional[float] = Field(
-        1.0, ge=0.25, le=4.0, description="Speed of the audio."
+        1.0,
+        ge=0.25,
+        le=4.0,
+        description="Speed of the audio. The gpt-audio models only have 1.0.",
     )
 
 
 class AudioTranscriptionRequest(BaseModel):
     model: Optional[str] = Field(
-        "whisper-1", description="Model to use. Defaults to 'whisper-1'."
+        "gpt-transcribe", description="Model to use. Defaults to 'gpt-transcribe'."
     )
     file: Union[
         bytes,
@@ -722,13 +726,17 @@ class AudioTranscriptionRequest(BaseModel):
         None, description="Optional prompt for the transcription."
     )
     response_format: Optional[Literal["json", "text", "srt", "verbose_json", "vtt"]] = (
-        Field("json", description="Response format.")
+        Field(
+            "json",
+            description="Response format. gpt-transcribe only has 'json' and 'text'.",
+        )
     )
     temperature: Optional[float] = Field(
         0.0, ge=0.0, le=1.0, description="Sampling temperature."
     )
     timestamp_granularities: Optional[List[Literal["word", "segment"]]] = Field(
-        None, description="Granularity of timestamps."
+        None,
+        description="Granularity of timestamps. gpt-transcribe has none.",
     )
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -778,7 +786,7 @@ class AudioTranscriptionRequest(BaseModel):
 
 class AudioTranslationRequest(BaseModel):
     model: Optional[str] = Field(
-        "whisper-1", description="Model to use. Defaults to 'whisper-1'."
+        "gpt-transcribe", description="Model to use. Defaults to 'gpt-transcribe'."
     )
     file: Union[
         bytes,
@@ -794,7 +802,10 @@ class AudioTranslationRequest(BaseModel):
         None, description="Optional prompt for the translation."
     )
     response_format: Optional[Literal["json", "text", "srt", "verbose_json", "vtt"]] = (
-        Field("json", description="Response format.")
+        Field(
+            "json",
+            description="Response format. OpenAI's gpt models only have 'json' and 'text'.",
+        )
     )
     temperature: Optional[float] = Field(
         0.0, ge=0.0, le=1.0, description="Sampling temperature."

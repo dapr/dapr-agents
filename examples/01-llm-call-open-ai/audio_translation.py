@@ -23,9 +23,8 @@ audio_file_path = "speech.mp3"
 
 # Create a translation request
 translation_request = AudioTranslationRequest(
-    model="whisper-1",
+    model="gpt-transcribe",
     file=audio_file_path,
-    prompt="The user will provide an audio file in Spanish. Translate the audio to English and transcribe the english text, word for word.",
 )
 
 # Generate translation

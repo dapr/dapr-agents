@@ -90,7 +90,7 @@ uv run python text_completion_stream_with_tools.py
 Here, the model can decide to call your `add_numbers` function mid‐stream, and you’ll see those calls (and their results) as they come in.
 
 ### Audio
-You can use the OpenAIAudioClient in `dapr-agents` for basic tasks with the OpenAI Audio API. We will explore:
+You can use the OpenAIAudioClient in `dapr-agents` for basic tasks with OpenAI's audio models. We will explore:
 
 - Generating speech from text and saving it as an MP3 file.
 - Transcribing audio to text.
