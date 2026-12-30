@@ -18,7 +18,7 @@ from typing import Any, Dict, List
 
 import pytest
 
-from dapr_agents.tool.results import MAX_TURN_BYTES, shorten_replies
+from dapr_agents.tool.results import SHORTENED_TURN_BYTES, shorten_replies
 
 HUGE = "".join(f"row {i}, " for i in range(300_000))
 
@@ -63,13 +63,13 @@ def test_only_text_is_shortened(content):
 @pytest.mark.parametrize("char", ["x", "漢", "😀", "\ud800", '"'])
 def test_turn_fits_whatever_its_characters_cost_in_json(char):
     replies = [_reply(char * 600_000, f"c{i}") for i in range(4)]
-    assert _turn_bytes(shorten_replies(replies)) <= MAX_TURN_BYTES
+    assert _turn_bytes(shorten_replies(replies)) <= SHORTENED_TURN_BYTES
 
 
 def test_a_thousand_long_replies_fit_in_call_order():
     replies = [_reply("漢" * 5_000, f"c{i}") for i in range(1_000)]
     shortened = shorten_replies(replies)
-    assert _turn_bytes(shortened) <= MAX_TURN_BYTES
+    assert _turn_bytes(shortened) <= SHORTENED_TURN_BYTES
     assert [r["tool_call_id"] for r in shortened] == [f"c{i}" for i in range(1_000)]
 
 
@@ -87,4 +87,6 @@ def test_marker_carries_the_note_about_the_full_result():
 
 def test_a_limit_does_not_let_a_turn_grow_too_large():
     replies = [_reply("漢" * 5_000, f"c{i}") for i in range(1_000)]
-    assert _turn_bytes(shorten_replies(replies, max_chars=4_000)) <= MAX_TURN_BYTES
+    assert (
+        _turn_bytes(shorten_replies(replies, max_chars=4_000)) <= SHORTENED_TURN_BYTES
+    )
