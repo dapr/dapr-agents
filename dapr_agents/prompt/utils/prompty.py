@@ -265,10 +265,20 @@ class PromptyHelper:
                     expected_type = type_mapping.get(expected_type.lower(), None)
 
                 # Optionally validate types if defined in `settings`
-                if expected_type and not isinstance(merged_inputs[key], expected_type):
-                    raise TypeError(
-                        f"Input '{key}' must be of type {expected_type.__name__}, but got {type(merged_inputs[key]).__name__}"
+                if expected_type:
+                    actual = merged_inputs[key]
+                    is_bool_for_number = expected_type == (int, float) and isinstance(
+                        actual, bool
                     )
+                    if not isinstance(actual, expected_type) or is_bool_for_number:
+                        type_name = (
+                            " or ".join(t.__name__ for t in expected_type)
+                            if isinstance(expected_type, tuple)
+                            else expected_type.__name__
+                        )
+                        raise TypeError(
+                            f"Input '{key}' must be of type {type_name}, but got {type(actual).__name__}"
+                        )
                 prepared_inputs[key] = PromptyHelper.resolve_env(merged_inputs[key])
 
             # Check if there is a default value in the settings

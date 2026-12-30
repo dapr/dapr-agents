@@ -13,6 +13,8 @@
 
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
+import pytest
+
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.prompt.utils.prompty import PromptyHelper
 
@@ -97,3 +99,55 @@ user:
         template = prompty.to_prompt_template("jinja2")
 
         assert sorted(template.input_variables) == ["question", "subject", "topic"]
+
+
+class TestPromptyPrepareInputsNumberValidation:
+    """Regression tests for PromptyHelper.prepare_inputs() number validation (#1098)."""
+
+    def test_invalid_number_raises_type_error_not_attribute_error(self):
+        for bad in ("abc", None, []):
+            with pytest.raises(TypeError, match="int or float"):
+                PromptyHelper.prepare_inputs(
+                    inputs={"count": bad},
+                    prompty_inputs={"count": {"type": "number"}},
+                    prompty_sample={},
+                )
+
+    def test_bool_rejected_for_number_including_uppercase_type(self):
+        for val in (True, False):
+            for decl_type in ("number", "NUMBER"):
+                with pytest.raises(TypeError, match="int or float"):
+                    PromptyHelper.prepare_inputs(
+                        inputs={"count": val},
+                        prompty_inputs={"count": {"type": decl_type}},
+                        prompty_sample={},
+                    )
+
+    def test_valid_numbers_and_booleans_and_other_types(self):
+        for val in (0, 0.0, -5, 3.14):
+            res = PromptyHelper.prepare_inputs(
+                inputs={"count": val},
+                prompty_inputs={"count": {"type": "number"}},
+                prompty_sample={},
+            )
+            assert res["count"] == val
+
+        assert PromptyHelper.prepare_inputs(
+            inputs={"flag": True},
+            prompty_inputs={"flag": {"type": "boolean"}},
+            prompty_sample={},
+        ) == {"flag": True}
+
+        with pytest.raises(TypeError, match="bool"):
+            PromptyHelper.prepare_inputs(
+                inputs={"flag": 1},
+                prompty_inputs={"flag": {"type": "boolean"}},
+                prompty_sample={},
+            )
+
+        with pytest.raises(TypeError, match="str"):
+            PromptyHelper.prepare_inputs(
+                inputs={"name": 123},
+                prompty_inputs={"name": {"type": "string"}},
+                prompty_sample={},
+            )
