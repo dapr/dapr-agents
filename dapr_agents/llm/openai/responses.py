@@ -141,7 +141,7 @@ def _to_input_items(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     if content is None:
         content = message.get("refusal")
     if isinstance(content, list):
-        content = [_to_content_part(part) for part in content]
+        content = [_to_content_part(part, role) for part in content]
 
     if role == "tool":
         return [
@@ -172,10 +172,12 @@ def _to_input_items(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     return items
 
 
-def _to_content_part(part: Dict[str, Any]) -> Dict[str, Any]:
+def _to_content_part(part: Dict[str, Any], role: str) -> Dict[str, Any]:
     match part["type"]:
         case "text":
-            return {**part, "type": "input_text"}
+            # The Responses API rejects input_text in assistant messages
+            text_type = "output_text" if role == "assistant" else "input_text"
+            return {**part, "type": text_type}
         case "image_url":
             image = part["image_url"]
             return {

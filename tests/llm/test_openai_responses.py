@@ -276,6 +276,12 @@ def test_content_part_gets_its_responses_type(
     assert message["content"] == [responses_part]
 
 
+def test_text_part_of_an_assistant_message_is_output() -> None:
+    part = {"type": "text", "text": "Hi"}
+    (message,) = request_for([{"role": "assistant", "content": [part]}])["input"]
+    assert message["content"] == [{"type": "output_text", "text": "Hi"}]
+
+
 def test_tool_is_flat_and_not_strict() -> None:
     (sent_tool,) = request_for(tools=[get_weather])["tools"]
     assert sent_tool["name"] == "get_weather"
