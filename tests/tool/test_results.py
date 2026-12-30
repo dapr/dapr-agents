@@ -38,7 +38,7 @@ def test_turn_of_almost_the_limit_is_left_alone():
     assert shorten_replies(replies) == replies
 
 
-@pytest.mark.parametrize("text", [HUGE, HUGE_CHINESE])
+@pytest.mark.parametrize("text", [HUGE, HUGE_CHINESE], ids=["ascii", "chinese"])
 def test_marker_says_exactly_which_characters_are_missing(text):
     [reply] = shorten_replies([_reply(text)])
     head, rest = reply["content"].split("\n[... characters ")
