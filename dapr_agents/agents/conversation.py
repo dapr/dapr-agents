@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set
+
+from dapr_agents.tool.utils.serialization import serialize_tool_result
 
 
 @dataclass
@@ -102,4 +104,39 @@ def fold_conversation(
     return messages
 
 
-__all__ = ["Transcript", "fold_conversation"]
+def recorded_tool_results(
+    events: Iterable[Any], run_tool_name: str, decode: Callable[[str], Any]
+) -> Iterator[str]:
+    """
+    The full text of every tool result a run's history holds.
+
+    The workflow body gives the model the same text, or a shortened form of it.
+    What a hook supplied instead of a result, a user answered, or a tool computed
+    in its own workflow code is not included.
+    ``run_tool`` activities record the finished reply. MCP tools, agents used as
+    tools and tools that take the workflow context record their raw result, in a
+    child workflow or an activity of their own. Other activities are included,
+    because the history doesn't tell them apart from those.
+
+    Args:
+        events: History events, oldest first (``HistoryEvent`` protos).
+        run_tool_name: Registered name of the agent's ``run_tool`` activity.
+        decode: Turns a recorded result into the value the workflow body got.
+    """
+    run_tool_ids: Set[int] = set()
+    for event in events:
+        if event.HasField("taskScheduled"):
+            if event.taskScheduled.name == run_tool_name:
+                run_tool_ids.add(event.eventId)
+        elif event.HasField("taskCompleted"):
+            result = decode(event.taskCompleted.result.value or "null")
+            if event.taskCompleted.taskScheduledId in run_tool_ids:
+                yield result["content"]
+            else:
+                yield serialize_tool_result(result)
+        elif event.HasField("childWorkflowInstanceCompleted"):
+            raw = event.childWorkflowInstanceCompleted.result.value
+            yield serialize_tool_result(decode(raw or "null"))
+
+
+__all__ = ["Transcript", "fold_conversation", "recorded_tool_results"]

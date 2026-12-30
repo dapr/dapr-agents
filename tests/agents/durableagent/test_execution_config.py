@@ -152,6 +152,7 @@ class TestExecutionConfigDefaults(ExecutionConfigTestBase):
             agent.execution.approval, AgentApprovalConfig
         )  # test_hitl.py covers approval config defaults
         assert agent.execution.max_approval_rounds is None
+        assert agent.execution.max_tool_result_chars is None
         assert agent.execution.max_grpc_inbound_message_size_bytes is None
         assert agent.execution.streaming is False
         assert agent.execution.stream_listener is None
@@ -200,6 +201,7 @@ class TestExecutionConfigFromInstantiation(ExecutionConfigTestBase):
             max_grpc_inbound_message_size_bytes=123456,
             approval=AgentApprovalConfig(),
             max_approval_rounds=3,
+            max_tool_result_chars=20_000,
             streaming=False,
             stream_listener=None,
             builtin_tools=[BuiltinTool.ASK_USER],
@@ -217,6 +219,7 @@ class TestExecutionConfigFromInstantiation(ExecutionConfigTestBase):
         assert agent.execution.orchestration_mode == OrchestrationMode.AGENT
         assert isinstance(agent.execution.approval, AgentApprovalConfig)
         assert agent.execution.max_approval_rounds == 3
+        assert agent.execution.max_tool_result_chars == 20_000
         assert agent.execution.max_grpc_inbound_message_size_bytes == 123456
         assert agent.execution.streaming is False
         assert agent.execution.stream_listener is None
@@ -357,6 +360,18 @@ class TestExecutionConfigFromInstantiation(ExecutionConfigTestBase):
             (
                 AgentExecutionConfig(max_approval_rounds=123.45),
                 "max_approval_rounds",
+            ),
+            (
+                AgentExecutionConfig(max_tool_result_chars="many"),
+                "max_tool_result_chars",
+            ),
+            (
+                AgentExecutionConfig(max_tool_result_chars=999),
+                "max_tool_result_chars",
+            ),
+            (
+                AgentExecutionConfig(max_tool_result_chars=1500.5),
+                "max_tool_result_chars",
             ),
         ],
     )
