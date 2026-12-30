@@ -130,6 +130,7 @@ from dapr_agents.types.streaming import (
 )
 from dapr_agents.types.tools import ToolExecutionRecord, ToolExecutionStatus
 from dapr_agents.tool.headers import with_tool_call_headers
+from dapr_agents.tool.results import MAX_TURN_BYTES, shorten_replies
 from dapr_agents.tool.utils.serialization import serialize_tool_result
 from dapr_agents.workflow.decorators import message_router, workflow_entry
 from dapr_agents.workflow.utils.grpc import apply_grpc_options
@@ -1213,7 +1214,8 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
 
                         # Every tool call of the turn gets exactly one reply, in call
                         # order; the next call_llm carries them as its new messages.
-                        transcript.add(*(tr for tr in ordered if tr is not None))
+                        replies = [tr for tr in ordered if tr is not None]
+                        transcript.add(*self._shorten_replies(ctx, replies))
                         continue
 
                     final_message = assistant_response
@@ -4324,6 +4326,24 @@ class DurableAgent(DurableExecutorMixin, AgentBase):
     def _forget(self, instance_id: str) -> None:
         with self._conversations_lock:
             self._conversations.pop(instance_id, None)
+
+    def _shorten_replies(
+        self, ctx: wf.DaprWorkflowContext, replies: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        The tool replies of one turn, as the LLM gets them.
+
+        This changes what the next ``call_llm`` receives, not which activities run
+        or their order, so it needs no patch.
+        """
+        shortened = shorten_replies(replies)
+        if shortened != replies and not ctx.is_replaying:
+            logger.warning(
+                f"Agent '{self.name}' shortened the tool results of one turn: together "
+                f"they take more than {MAX_TURN_BYTES} bytes, the most one workflow "
+                f"step can carry (instance={ctx.instance_id}). Let the tool return less."
+            )
+        return shortened
 
     def _instance_history(self, instance_id: str) -> List[Any]:
         """Committed history events of ``instance_id``, with payloads, from the sidecar."""
