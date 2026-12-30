@@ -26,14 +26,25 @@ from typing import (
     Union,
 )
 
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from pydantic import BaseModel, Field, model_validator
 from dapr_agents.llm.chat import ChatClientBase
 from dapr_agents.llm.openai.client.base import OpenAIClientBase
+from dapr_agents.llm.openai.responses import (
+    to_chat_completion,
+    to_chat_completion_chunks,
+    to_responses_request,
+)
 from dapr_agents.llm.utils import RequestHandler, ResponseHandler
 from dapr_agents.prompt.base import PromptTemplateBase
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.tool import AgentTool
-from dapr_agents.types.llm import AzureOpenAIModelConfig, OpenAIModelConfig
+from dapr_agents.types.exceptions import NotSupportedError
+from dapr_agents.types.llm import (
+    AzureOpenAIClientConfig,
+    AzureOpenAIModelConfig,
+    OpenAIModelConfig,
+)
 from dapr_agents.types.message import (
     BaseMessage,
     LLMChatCandidateChunk,
@@ -62,6 +73,14 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
     )
     prompt_template: Optional[PromptTemplateBase] = Field(
         default=None, description="Optional prompt-template to format inputs."
+    )
+    use_responses_api: bool = Field(
+        default=False,
+        description=(
+            "Send requests to OpenAI's Responses API instead of Chat Completions. "
+            "Set this to use tools with a model that rejects them in Chat "
+            "Completions while it reasons, such as gpt-6-luna. Not supported with Azure."
+        ),
     )
 
     SUPPORTED_STRUCTURED_MODES: ClassVar[set[str]] = {"json", "function_call"}
@@ -230,10 +249,9 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
 
         # 7) Call API + hand off to ResponseHandler
         try:
-            logger.info("Calling OpenAI ChatCompletion...")
-            logger.debug(f"ChatCompletion params: {params}")
-            resp = self.client.chat.completions.create(**params, timeout=self.timeout)
-            logger.info("ChatCompletion response received.")
+            logger.info("Calling OpenAI...")
+            resp = self._request_completion(params)
+            logger.info("OpenAI response received.")
             return ResponseHandler.process_response(
                 response=resp,
                 llm_provider=self.provider,
@@ -245,7 +263,24 @@ class OpenAIChatClient(OpenAIClientBase, ChatClientBase):
             error_type = type(e).__name__
             error_msg = str(e)
 
-            logger.error(f"OpenAI ChatCompletion API error: {error_type} - {error_msg}")
+            logger.error(f"OpenAI API error: {error_type} - {error_msg}")
             logger.error("Full error details:", exc_info=True)
 
             raise ValueError(f"OpenAI API error ({error_type}): {error_msg}") from e
+
+    def _request_completion(
+        self, params: Dict[str, Any]
+    ) -> Union[ChatCompletion, Iterator[ChatCompletionChunk]]:
+        """Send a Chat Completions request to the API that the client is set to use."""
+        if not self.use_responses_api:
+            logger.debug(f"ChatCompletion params: {params}")
+            return self.client.chat.completions.create(**params, timeout=self.timeout)
+
+        if isinstance(self.config, AzureOpenAIClientConfig):
+            raise NotSupportedError("use_responses_api is not supported with Azure")
+        request = to_responses_request(params)
+        logger.debug(f"Responses API request: {request}")
+        resp = self.client.responses.create(**request, timeout=self.timeout)
+        if params["stream"]:
+            return to_chat_completion_chunks(resp)
+        return to_chat_completion(resp)
