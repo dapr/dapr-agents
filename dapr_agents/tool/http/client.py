@@ -16,6 +16,7 @@ from typing import Dict, Optional, Any, Union
 import logging
 import requests
 
+from dapr.clients.http.helpers import get_api_url
 from pydantic import BaseModel, Field, PrivateAttr
 from dapr_agents.tool.headers import get_tool_call_headers, merge_headers
 from dapr_agents.types import ToolError
@@ -60,9 +61,18 @@ def _parse_bool_env(value: str) -> bool:
         raise ValueError(f"Cannot parse '{value}' as boolean")
 
 
+def _sidecar_invoke_url() -> str:
+    """Return the service invocation URL of the sidecar the Dapr SDK is configured for."""
+    return f"{get_api_url()}/invoke"
+
+
 class DaprHTTPClient(BaseModel):
     """
     Client for sending HTTP requests to Dapr endpoints.
+
+    Requests that go through the Dapr sidecar use the address the Dapr SDK
+    resolves when the client is created: ``DAPR_HTTP_ENDPOINT`` if set, otherwise
+    ``DAPR_RUNTIME_HOST`` and ``DAPR_HTTP_PORT`` (default ``127.0.0.1:3500``).
     """
 
     dapr_app_id: Optional[str] = Field(
@@ -87,7 +97,7 @@ class DaprHTTPClient(BaseModel):
         description="Default headers to include in all requests.",
     )
 
-    _base_url: str = PrivateAttr(default="http://localhost:3500/v1.0/invoke")
+    _base_url: str = PrivateAttr(default_factory=_sidecar_invoke_url)
 
     def model_post_init(self, __context: Any) -> None:
         """Initialize the client after the model is created."""

@@ -22,6 +22,13 @@ from dapr_agents.tool.headers import with_tool_call_headers
 from dapr_agents.tool.http.client import DaprHTTPClient, _parse_bool_env
 
 
+@pytest.fixture(autouse=True)
+def _default_sidecar_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the sidecar address of the machine running the tests out of them."""
+    for name in ("DAPR_HTTP_ENDPOINT", "DAPR_RUNTIME_HOST", "DAPR_HTTP_PORT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 class TestParseBoolEnv:
     """Test suite for _parse_bool_env helper function."""
 
@@ -130,7 +137,58 @@ class TestDaprHTTPClient:
     def test_base_url_private_attribute(self):
         """Test that _base_url private attribute is set correctly."""
         client = DaprHTTPClient()
-        assert client._base_url == "http://localhost:3500/v1.0/invoke"
+        assert client._base_url == "http://127.0.0.1:3500/v1.0/invoke"
+
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [
+            ({"DAPR_HTTP_PORT": "3601"}, "http://127.0.0.1:3601"),
+            (
+                {"DAPR_RUNTIME_HOST": "10.0.0.5", "DAPR_HTTP_PORT": "3601"},
+                "http://10.0.0.5:3601",
+            ),
+            (
+                {
+                    "DAPR_HTTP_ENDPOINT": "https://dapr.example.com",
+                    "DAPR_HTTP_PORT": "3601",
+                },
+                "https://dapr.example.com",
+            ),
+        ],
+        ids=["port", "host-and-port", "endpoint-wins"],
+    )
+    @pytest.mark.parametrize(
+        ("target", "endpoint"),
+        [
+            ({"dapr_app_id": "orders"}, ""),
+            ({"dapr_http_endpoint": "orders"}, ""),
+            ({}, "orders"),
+        ],
+        ids=["app-id", "http-endpoint-resource", "request-endpoint"],
+    )
+    def test_sidecar_requests_use_the_configured_address(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        expected: str,
+        target: dict[str, str],
+        endpoint: str,
+    ) -> None:
+        """Every sidecar route goes to the address set in the environment."""
+        monkeypatch.setenv("DAPR_AGENTS_OTEL_ENABLED", "false")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        client = DaprHTTPClient(**target)
+        response = Mock(ok=True, status_code=200, text="ok")
+        with patch(
+            "dapr_agents.tool.http.client.requests.get", return_value=response
+        ) as get:
+            client.do_http_request(payload={}, endpoint=endpoint, path="/list")
+
+        assert get.call_args.kwargs["url"] == (
+            f"{expected}/v1.0/invoke/orders/method/list"
+        )
 
     @patch.dict(os.environ, {"DAPR_AGENTS_OTEL_ENABLED": "false"}, clear=False)
     def test_empty_headers_default(self):
@@ -200,12 +258,15 @@ class TestDaprHTTPClient:
         """dapr_app_id should route through the local Dapr sidecar's invoke API."""
         client = DaprHTTPClient(dapr_app_id="my-app")
         url = client._validate_endpoint_type(endpoint="", path="/users")
-        assert url == "http://localhost:3500/v1.0/invoke/my-app/method/users"
+        assert url == "http://127.0.0.1:3500/v1.0/invoke/my-app/method/users"
 
     @patch.dict(os.environ, {"DAPR_AGENTS_OTEL_ENABLED": "false"}, clear=False)
-    def test_validate_endpoint_type_with_http_endpoint_requests_fqdn_directly(self):
+    def test_validate_endpoint_type_with_http_endpoint_requests_fqdn_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """http_endpoint is documented as an FQDN URL, so it must be requested
         directly rather than through the Dapr sidecar's invoke API."""
+        monkeypatch.setenv("DAPR_HTTP_PORT", "3601")
         client = DaprHTTPClient(http_endpoint="https://api.example.com")
         url = client._validate_endpoint_type(endpoint="", path="/users")
         assert url == "https://api.example.com/users"
