@@ -148,12 +148,9 @@ class AgentTool(BaseModel):
                         )
                         await tool_session.initialize()
                         result = await tool_session.call_tool(tool_name, tool_args)
-                tool_result = CallToolResult(
-                    isError=False,
-                    content=[TextContent(type="text", text=str(result))],
-                    structuredContent={},
-                )
-                return tool_result
+                # Pass the server's result through so isError and the
+                # tool's own content reach the agent unchanged.
+                return result
             except (ValidationError, ToolError, Exception) as e:
                 err_type = type(e).__name__
                 logger.error(f"{err_type} running tool: {str(e)}")
