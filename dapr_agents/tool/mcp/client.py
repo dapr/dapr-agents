@@ -48,6 +48,18 @@ logger = logging.getLogger(__name__)
 _HTTP_TRANSPORTS = frozenset({"sse", "streamable_http"})
 
 
+async def _list_all_pages(list_page: Any, field: str) -> list:
+    """Call an MCP list method page by page until ``nextCursor`` runs out."""
+    items: list = []
+    page = await list_page()
+    while True:
+        items.extend(getattr(page, field))
+        cursor = getattr(page, "nextCursor", None)
+        if not cursor:
+            return items
+        page = await list_page(cursor=cursor)
+
+
 def _is_benign_teardown(exc: BaseException) -> bool:
     """Whether ``exc`` is a BrokenResourceError expected during stdio teardown.
 
@@ -496,12 +508,12 @@ class MCPClient(BaseModel):
         """
         logger.debug(f"Loading tools from server '{server_name}'")
         try:
-            # Get tools from the server
-            tools_response = await session.list_tools()
+            # Get tools from the server, following nextCursor through every page
+            mcp_tools = await _list_all_pages(session.list_tools, "tools")
 
             # Convert MCP tools to agent tools
             converted_tools = []
-            for mcp_tool in tools_response.tools:
+            for mcp_tool in mcp_tools:
                 # Skip tools not in allowed_tools if filtering is enabled
                 if self.allowed_tools and mcp_tool.name not in self.allowed_tools:
                     logger.debug(
@@ -542,12 +554,10 @@ class MCPClient(BaseModel):
         """
         logger.debug(f"Loading prompts from server '{server_name}'")
         try:
-            response = await session.list_prompts()
-            prompt_dict = {prompt.name: prompt for prompt in response.prompts}
+            prompts = await _list_all_pages(session.list_prompts, "prompts")
+            prompt_dict = {prompt.name: prompt for prompt in prompts}
 
-            loaded = [
-                f"{p.name} ({len(p.arguments or [])} args)" for p in response.prompts
-            ]
+            loaded = [f"{p.name} ({len(p.arguments or [])} args)" for p in prompts]
             logger.info(
                 f"Loaded {len(loaded)} prompts from server '{server_name}': "
                 + ", ".join(loaded)
