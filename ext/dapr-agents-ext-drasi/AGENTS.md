@@ -106,7 +106,7 @@ Notes:
 - Dedupe is best-effort. If `cachetools` is unavailable, duplicate detection is
     disabled and the extension logs a warning.
 - Generated schema files under `schemas/unpacked/` should be regenerated via
-    `scripts/generate-drasi-models.sh`; do not hand-edit them.
+    `scripts/regen-drasi-models.sh`; do not hand-edit them.
 
 ## Testing and development
 
