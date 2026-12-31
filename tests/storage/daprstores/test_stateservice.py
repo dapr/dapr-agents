@@ -12,7 +12,9 @@
 #
 
 import json
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
@@ -27,6 +29,11 @@ from dapr_agents.storage.daprstores.stateservice import (
 class Widget(BaseModel):
     name: str
     count: int = 0
+
+
+class Checkpoint(BaseModel):
+    run_id: UUID
+    created_at: datetime
 
 
 def _make_service(**kwargs) -> tuple[StateStoreService, MagicMock]:
@@ -334,6 +341,49 @@ def test_save_many_saves_each_item_with_qualified_key():
     service.save_many({"a": {"count": 1}, "b": {"count": 2}})
     calls = {c.args[0]: json.loads(c.args[1]) for c in store.save_state.call_args_list}
     assert calls == {"blog:a": {"count": 1}, "blog:b": {"count": 2}}
+
+
+def _checkpoint() -> Checkpoint:
+    return Checkpoint(
+        run_id=UUID("76dd39bc-a9ae-4380-a376-b1ba964f349c"),
+        created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+    )
+
+
+_CHECKPOINT_PAYLOAD = {
+    "run_id": "76dd39bc-a9ae-4380-a376-b1ba964f349c",
+    "created_at": "2026-01-02T03:04:05Z",
+}
+
+
+def test_save_serializes_model_with_uuid_and_datetime():
+    service, store = _make_service()
+    service.save(key="turn", value=_checkpoint())
+    args = store.save_state.call_args.args
+    assert args[0] == "turn"
+    assert json.loads(args[1]) == _CHECKPOINT_PAYLOAD
+
+
+def test_save_many_serializes_model_with_uuid_and_datetime():
+    service, store = _make_service()
+    service.save_many({"turn": _checkpoint()})
+    args = store.save_state.call_args.args
+    assert args[0] == "turn"
+    assert json.loads(args[1]) == _CHECKPOINT_PAYLOAD
+
+
+def test_saved_model_round_trips_through_validated_load():
+    service, store = _make_service(model=Checkpoint)
+    checkpoint = _checkpoint()
+    service.save(key="turn", value=checkpoint)
+    saved_payload = json.loads(store.save_state.call_args.args[1])
+
+    store.get_state.return_value = _state_response(saved_payload)
+    restored = service.load(key="turn", return_model=True)
+
+    assert restored == checkpoint
+    assert isinstance(restored.run_id, UUID)
+    assert isinstance(restored.created_at, datetime)
 
 
 def test_execute_transaction_passes_operations_and_metadata():
