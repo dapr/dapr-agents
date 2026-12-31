@@ -387,7 +387,8 @@ def _serialize_workflow_input(parsed: Any) -> Tuple[dict, Optional[dict]]:
         metadata = wf_input.get(METADATA_KEY)
     elif hasattr(parsed, "model_dump"):
         metadata = getattr(parsed, METADATA_KEY, None)
-        wf_input = parsed.model_dump()
+        # JSON mode, so that values such as a UUID or a datetime can be serialized
+        wf_input = parsed.model_dump(mode="json")
     elif is_dataclass(parsed):
         metadata = getattr(parsed, METADATA_KEY, None)
         wf_input = asdict(parsed)

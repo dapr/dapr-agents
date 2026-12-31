@@ -151,7 +151,8 @@ async def publish_event_message(
     """
     if isinstance(message, BaseModel):
         message_type = message_type or message.__class__.__name__
-        payload = message.model_dump()
+        # JSON mode, so that values such as a UUID or a datetime can be serialized
+        payload = message.model_dump(mode="json")
     elif isinstance(message, dict):
         if not message_type:
             raise ValueError(
