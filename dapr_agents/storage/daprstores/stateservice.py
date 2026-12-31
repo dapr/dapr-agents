@@ -144,9 +144,13 @@ class StateStoreService:
                     "Retrying state operation after error: %s", exc, exc_info=True
                 )
 
-    def _model_dump(self, model: BaseModel) -> Dict[str, Any]:
+    def _model_dump(
+        self, model: BaseModel, *, mode: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Dump a Pydantic model to dict (v2/v1 support)."""
         if hasattr(model, "model_dump"):
+            if mode is not None:
+                return model.model_dump(mode=mode)
             return model.model_dump()
         if hasattr(model, "dict"):
             return model.dict()
@@ -158,12 +162,14 @@ class StateStoreService:
 
         Accepts:
             - dict (returned as-is)
-            - pydantic BaseModel (dumped)
+            - pydantic BaseModel (dumped in JSON mode, so values such as
+              UUIDs and datetimes are JSON-serializable before `save()` and
+              `save_many()` encode the payload with `json.dumps`)
             - JSON str (parsed to dict)
             - JSON bytes (decoded to str, parsed to dict)
         """
         if isinstance(value, BaseModel):
-            return self._model_dump(value)
+            return self._model_dump(value, mode="json")
         if isinstance(value, dict):
             return value
         if isinstance(value, str):
