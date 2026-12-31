@@ -15,9 +15,11 @@ import asyncio
 import logging
 import time
 import pytest
+from datetime import datetime
 from typing import Union, Optional, List
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 from pydantic import BaseModel, Field
 
 from dapr_agents.workflow.decorators.decorators import message_router
@@ -2212,6 +2214,34 @@ def test_serialize_workflow_input_pydantic_model():
     wf_input, metadata = _serialize_workflow_input(model)
     assert wf_input == {"order_id": "1", "amount": 2.0, "customer": "Alice"}
     assert metadata is None
+
+
+def test_message_with_uuid_and_datetime_starts_its_workflow(filter_env):
+    """A valid message must not be sent back for retry because of its field types."""
+
+    class OrderPlaced(BaseModel):
+        order_id: UUID
+        placed_at: datetime
+
+    @message_router(pubsub="messagepubsub", topic="orders", message_model=OrderPlaced)
+    def handler(ctx, message):
+        pass
+
+    mock_dapr, mock_wf = filter_env
+    data = {
+        "order_id": "76dd39bc-a9ae-4380-a376-b1ba964f349c",
+        "placed_at": "2026-01-02T03:04:05Z",
+    }
+    _run_one_message(
+        mock_dapr, mock_wf, handler, _make_cloudevent(data, type="OrderPlaced")
+    )
+
+    mock_dapr.subscribe.return_value.respond_success.assert_called_once()
+    mock_dapr.subscribe.return_value.respond_retry.assert_not_called()
+    wf_input = mock_wf.schedule_new_workflow.call_args.kwargs["input"]
+    assert {key: wf_input[key] for key in data} == data
+    # The workflow can validate its input back into the model
+    assert OrderPlaced.model_validate(wf_input) == OrderPlaced.model_validate(data)
 
 
 def test_serialize_workflow_input_dataclass():
