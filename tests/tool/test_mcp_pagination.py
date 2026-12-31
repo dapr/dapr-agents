@@ -17,6 +17,7 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from dapr_agents.tool import AgentTool
 from dapr_agents.tool.mcp import MCPClient
 
 _PAGES = {None: ("page-2", 0), "page-2": (None, 1)}
@@ -55,6 +56,14 @@ async def test_loads_tools_from_every_page():
     ) as session:
         tools = await client._load_tools_from_session("srv", session)
     assert sorted(t.name for t in tools) == ["srv_tool_0", "srv_tool_1"]
+
+
+async def test_from_mcp_session_loads_tools_from_every_page():
+    async with create_connected_server_and_client_session(
+        _paginated_server()
+    ) as session:
+        tools = await AgentTool.from_mcp_session(session)
+    assert len(tools) == 2
 
 
 async def test_loads_prompts_from_every_page():

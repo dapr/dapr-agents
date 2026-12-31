@@ -224,9 +224,11 @@ class AgentTool(BaseModel):
         Returns:
             List[AgentTool]: List of ready-to-use AgentTool objects.
         """
-        mcp_tools_response = await session.list_tools()
+        from dapr_agents.tool.mcp.client import _list_all_pages
+
+        mcp_tools = await _list_all_pages(session.list_tools, "tools")
         return cls.from_mcp_many(
-            mcp_tools_response.tools,
+            mcp_tools,
             session=session,
         )
 
