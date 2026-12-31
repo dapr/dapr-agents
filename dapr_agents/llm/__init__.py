@@ -13,6 +13,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from .aiapi_network.chat import AIAPINetworkChatClient
 from .anthropic.chat import AnthropicChatClient
 from .atlara.chat import AtlaraChatClient
 from .atlascloud.chat import AtlasCloudChatClient
@@ -40,6 +41,7 @@ __all__ = [
     "DaprChatClient",
     "AnthropicChatClient",
     "AtlaraChatClient",
+    "AIAPINetworkChatClient",
     "AtlasCloudChatClient",
     "LiteLLMChatClient",
 ]
