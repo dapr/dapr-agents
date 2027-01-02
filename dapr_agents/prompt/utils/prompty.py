@@ -86,6 +86,10 @@ class PromptyHelper:
                 content = f.read()
         else:
             content = prompty_source  # Treat as inline content
+            # `open(..., "r")` applies universal newlines to files, so normalize
+            # inline content the same way before matching the LF-only pattern.
+            if isinstance(content, str):
+                content = content.replace("\r\n", "\n").replace("\r", "\n")
 
         pattern = r"-{3,}\n(.*?)\n-{3,}\n(.*)"
         match = re.search(pattern, content, re.DOTALL)
