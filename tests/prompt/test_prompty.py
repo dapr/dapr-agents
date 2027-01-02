@@ -13,6 +13,8 @@
 
 """Unit tests for Prompty and PromptyHelper prompt utilities."""
 
+import pytest
+
 from dapr_agents.prompt.prompty import Prompty
 from dapr_agents.prompt.utils.prompty import PromptyHelper
 
@@ -97,3 +99,77 @@ user:
         template = prompty.to_prompt_template("jinja2")
 
         assert sorted(template.input_variables) == ["question", "subject", "topic"]
+
+
+class TestPromptyInlineLineEndings:
+    """Regression tests for inline Prompty content with CRLF or CR line endings.
+
+    ``Prompty.load(path)`` reads the file in text mode, which turns CRLF and
+    CR into LF before the frontmatter regex runs. Inline strings were matched
+    as-is, so the same template passed as a string raised ``ValueError``.
+    """
+
+    LF_CONTENT = (
+        "---\n"
+        "name: Inline Line Endings\n"
+        "model:\n"
+        "  api: chat\n"
+        "  configuration:\n"
+        "    type: openai\n"
+        "    name: gpt-4o\n"
+        "  parameters:\n"
+        "    max_tokens: 64\n"
+        "---\n"
+        "system:\n"
+        "You are a helpful assistant.\n"
+        "\n"
+        "user:\n"
+        "{{question}}\n"
+    )
+
+    @staticmethod
+    def _load_variants(tmp_path):
+        lf = TestPromptyInlineLineEndings.LF_CONTENT
+        variants = {
+            "lf_inline": lf,
+            "crlf_inline": lf.replace("\n", "\r\n"),
+            "cr_inline": lf.replace("\n", "\r"),
+        }
+        crlf_file = tmp_path / "inline-line-endings.prompty"
+        crlf_file.write_bytes(variants["crlf_inline"].encode("utf-8"))
+        variants["crlf_file"] = crlf_file
+        return variants
+
+    def test_inline_crlf_and_cr_match_lf_and_file(self, tmp_path):
+        """Inline CRLF/CR content loads like LF inline content and a CRLF file."""
+        loaded = {
+            name: Prompty.load(source)
+            for name, source in self._load_variants(tmp_path).items()
+        }
+
+        baseline = loaded["lf_inline"]
+        for name in ("crlf_inline", "cr_inline", "crlf_file"):
+            prompt = loaded[name]
+            assert prompt.name == baseline.name == "Inline Line Endings"
+            assert prompt.inputs == baseline.inputs
+            assert prompt.content == baseline.content
+            assert (
+                prompt.content
+                == "system:\nYou are a helpful assistant.\n\nuser:\n{{question}}\n"
+            )
+
+    def test_inline_crlf_keeps_frontmatter_values(self):
+        """The parser returns the same metadata for inline CRLF and inline LF."""
+        lf_meta, lf_body = PromptyHelper.parse_prompty_content(self.LF_CONTENT)
+        crlf_source = self.LF_CONTENT.replace("\n", "\r\n")
+        meta, body = PromptyHelper.parse_prompty_content(crlf_source)
+
+        assert meta == lf_meta
+        assert meta["name"] == "Inline Line Endings"
+        assert meta["model"]["parameters"]["max_tokens"] == 64
+        assert body == lf_body
+
+    def test_invalid_inline_content_still_raises(self):
+        """Content without frontmatter still raises the existing ValueError."""
+        with pytest.raises(ValueError, match="could not extract frontmatter"):
+            Prompty.load("no frontmatter here")
