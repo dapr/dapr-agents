@@ -108,3 +108,36 @@ class TestCreateVectorIndexValidation:
         graph_store.create_vector_index(
             label="Chunk", property="embedding", dimensions=8
         )  # should not raise
+
+    @pytest.mark.parametrize("dimensions", [True, False, 0, -1, 1.5, "8"])
+    def test_rejects_invalid_dimensions(self, graph_store, dimensions):
+        with pytest.raises(ValueError, match="dimensions"):
+            graph_store.create_vector_index(
+                label="Chunk", property="embedding", dimensions=dimensions
+            )
+
+
+class TestQueryPaginationLimitValidation:
+    @pytest.mark.parametrize(
+        "limit",
+        ["10 RETURN 1 //", "10", "", 0, -1, 1.5, True, False],
+    )
+    def test_rejects_invalid_pagination_limit(self, graph_store, limit):
+        graph_store.client.driver.session.reset_mock()
+        with pytest.raises(ValueError, match="pagination_limit"):
+            graph_store.query("MATCH (n) RETURN n", pagination_limit=limit)
+        graph_store.client.driver.session.assert_not_called()
+
+    def test_accepts_positive_int_pagination_limit(self, graph_store):
+        session = graph_store.client.driver.session.return_value.__enter__.return_value
+        session.run.reset_mock()
+        session.run.return_value = []
+        graph_store.query("MATCH (n) RETURN n", pagination_limit=10)
+        assert session.run.call_args.args[0] == "MATCH (n) RETURN n LIMIT 10"
+
+    def test_omits_limit_when_pagination_limit_is_none(self, graph_store):
+        session = graph_store.client.driver.session.return_value.__enter__.return_value
+        session.run.reset_mock()
+        session.run.return_value = []
+        graph_store.query("MATCH (n) RETURN n")
+        assert session.run.call_args.args[0] == "MATCH (n) RETURN n"

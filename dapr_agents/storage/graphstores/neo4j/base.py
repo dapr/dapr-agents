@@ -237,12 +237,19 @@ class Neo4jGraphStore(GraphStoreBase):
             List[Dict[str, Any]]: A list of dictionaries representing the query results.
 
         Raises:
-            ValueError: If there is a syntax error in the Cypher query.
+            ValueError: If there is a syntax error in the Cypher query or `pagination_limit` is invalid.
             Neo4jError: If any other Neo4j-related error occurs.
         """
         from neo4j import Query
         from neo4j.exceptions import Neo4jError, CypherSyntaxError
         import time
+
+        if pagination_limit is not None and (
+            isinstance(pagination_limit, bool)
+            or not isinstance(pagination_limit, int)
+            or pagination_limit <= 0
+        ):
+            raise ValueError("`pagination_limit` must be a positive integer.")
 
         params = params or {}
         sanitize = sanitize if sanitize is not None else self.sanitize
@@ -251,7 +258,7 @@ class Neo4jGraphStore(GraphStoreBase):
         try:
             with self.client.driver.session(database=self.client.database) as session:
                 # Add pagination support if a limit is provided
-                if pagination_limit:
+                if pagination_limit is not None:
                     query = f"{query} LIMIT {pagination_limit}"
 
                 result = session.run(
@@ -440,8 +447,12 @@ class Neo4jGraphStore(GraphStoreBase):
         validate_cypher_identifier(label, "node label")
         validate_cypher_identifier(property, "property")
 
-        # Ensure dimensions is valid
-        if not isinstance(dimensions, int) or dimensions <= 0:
+        # Ensure dimensions is valid (bool is a subclass of int in Python)
+        if (
+            isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or dimensions <= 0
+        ):
             raise ValueError("`dimensions` must be a positive integer.")
 
         # Construct index name and query
